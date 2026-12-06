@@ -241,7 +241,7 @@ describe("pathGuard", () => {
       enforceAllowedRoots: true,
       mustExist: false,
     });
-    expect(isPathInsideDir(resolved, workspace)).toBe(true);
+    expect(isPathInsideDir(resolved, fs.realpathSync(workspace))).toBe(true);
 
     expect(() =>
       resolveSafePath("../escape/output.md", {

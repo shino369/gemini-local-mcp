@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { Settings } from "../config.js";
 import {
   PathGuardError,
@@ -308,22 +309,26 @@ export function evaluateShellPermission(
     throw err;
   }
 
-  // Block references to protected directories inside command text (including normalized form).
+  // Block references to protected directories inside command text (both raw resolved path
+  // and symlink-resolved realpath, e.g. /var/... and /private/var/... on macOS).
   const normalizedFull = normalizeShellForInspection(command);
   const normCmdLower = toPosixPath(command).toLowerCase();
   const normStrippedLower = toPosixPath(normalizedFull).toLowerCase();
   for (const dir of [ctx.dataDir, ...(ctx.protectedDirs ?? [])]) {
-    const realDirLower = toPosixPath(
-      realpathWithNonExistentLeaf(dir),
-    ).toLowerCase();
-    if (
-      normCmdLower.includes(realDirLower) ||
-      normStrippedLower.includes(realDirLower)
-    ) {
-      return {
-        allowed: false,
-        reason: "PROTECTED_SERVER_DIRECTORY_IN_COMMAND",
-      };
+    const dirVariants = new Set([
+      toPosixPath(path.resolve(dir)).toLowerCase(),
+      toPosixPath(realpathWithNonExistentLeaf(dir)).toLowerCase(),
+    ]);
+    for (const dirLower of dirVariants) {
+      if (
+        normCmdLower.includes(dirLower) ||
+        normStrippedLower.includes(dirLower)
+      ) {
+        return {
+          allowed: false,
+          reason: "PROTECTED_SERVER_DIRECTORY_IN_COMMAND",
+        };
+      }
     }
   }
 

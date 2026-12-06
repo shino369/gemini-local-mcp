@@ -32,26 +32,26 @@ assert_status() {
   fi
 }
 
-# 1. Loopback listener check
+# 1. Loopback listener check (inspect local bind column only, not peer 0.0.0.0:*)
 check_loopback() {
   if command -v ss >/dev/null 2>&1; then
-    local lines
-    lines="$(ss -ltnH "sport = :$PORT" 2>/dev/null || true)"
-    if [[ -n "$lines" ]] && ! echo "$lines" | grep -Eq '(0\.0\.0\.0|\*:|\[::\]:)'; then
+    local locals
+    locals="$(ss -ltnH "sport = :$PORT" 2>/dev/null | awk '{print $4}' || true)"
+    if [[ -n "$locals" ]] && ! echo "$locals" | grep -Eq '^(0\.0\.0\.0|\*|\[::\]):'; then
       pass "Loopback-only listener on port $PORT (ss)"
       return
     fi
-    fail "Port $PORT listener check failed (non-loopback or not listening)"
+    fail "Port $PORT listener check failed (non-loopback or not listening: ${locals:-none})"
     return
   fi
   if command -v lsof >/dev/null 2>&1; then
-    local lines
-    lines="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | tail -n +2 || true)"
-    if [[ -n "$lines" ]] && ! echo "$lines" | grep -Eq '(\*:|0\.0\.0\.0:)'; then
+    local locals
+    locals="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $9}' || true)"
+    if [[ -n "$locals" ]] && ! echo "$locals" | grep -Eq '^(\*|0\.0\.0\.0):'; then
       pass "Loopback-only listener on port $PORT (lsof)"
       return
     fi
-    fail "Port $PORT listener check failed (non-loopback or not listening)"
+    fail "Port $PORT listener check failed (non-loopback or not listening: ${locals:-none})"
     return
   fi
   pass "Loopback listener tool unavailable; skipping socket check"
