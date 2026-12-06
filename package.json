@@ -4,6 +4,7 @@
   "description": "Single-process, security-hardened local MCP server with OAuth 2.1 for Gemini Custom Apps over Tailscale Funnel",
   "type": "module",
   "license": "MIT",
+  "packageManager": "pnpm@12.14.0",
   "engines": {
     "node": ">=22.12.0"
   },

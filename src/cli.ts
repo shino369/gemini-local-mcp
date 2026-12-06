@@ -76,18 +76,25 @@ function getServerPackageRoot(): string {
 }
 
 function detectTailscaleHost(): string | null {
-  try {
-    const raw = execFileSync("tailscale", ["status", "--self", "--json"], {
-      encoding: "utf8",
-      timeout: 5000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const parsed = JSON.parse(raw) as { Self?: { DNSName?: string } };
-    const dns = parsed.Self?.DNSName?.trim().replace(/\.$/, "");
-    return dns || null;
-  } catch {
-    return null;
+  const candidates =
+    process.platform === "darwin"
+      ? ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+      : ["tailscale"];
+  for (const bin of candidates) {
+    try {
+      const raw = execFileSync(bin, ["status", "--self", "--json"], {
+        encoding: "utf8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const parsed = JSON.parse(raw) as { Self?: { DNSName?: string } };
+      const dns = parsed.Self?.DNSName?.trim().replace(/\.$/, "");
+      if (dns) return dns;
+    } catch {
+      // Try next candidate.
+    }
   }
+  return null;
 }
 
 function getWindowsCurrentUserSid(): string | null {
@@ -221,12 +228,16 @@ function printCredentialsBox(params: {
   console.log(
     "==================================================================",
   );
+  const sessionCmd =
+    process.platform === "win32"
+      ? "pwsh -File .\\scripts\\session.ps1"
+      : "./scripts/session.sh";
   console.log("Next steps:");
   console.log("  1. Review settings.json in the config directory.");
   console.log(
     "  2. Start an on-demand session (auto-closes Funnel on Ctrl+C):",
   );
-  console.log("       pwsh -File .\\scripts\\session.ps1");
+  console.log(`       ${sessionCmd}`);
   console.log("  3. In Gemini -> Settings -> Connected Apps -> Custom Apps:");
   console.log("     Paste the MCP Server URL, open Additional Settings,");
   console.log(

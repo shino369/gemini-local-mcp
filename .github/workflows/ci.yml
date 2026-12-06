@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Security Smoke (${{ matrix.os }} / Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+        exclude:
+          - os: macos-latest
+            node: 22
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, Build, and Unit/Security Tests
+        run: pnpm check
+
+      - name: Validate Bash scripts & run live security smoke test (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          node dist/cli.js init --host=ci-host.tailnet.ts.net --root="$PWD" --profile=workspace --port=18020 --data-dir="$SMOKE_DIR"
+          node dist/cli.js doctor --data-dir="$SMOKE_DIR" || true
+          node dist/cli.js start --data-dir="$SMOKE_DIR" &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$SMOKE_DIR"' EXIT
+          sleep 1
+          bash scripts/verify-security.sh 18020
+
+      - name: Run live security smoke test (Windows PS 5.1 & pwsh 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeDir = Join-Path $env:RUNNER_TEMP ("glm-ci-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+          node dist/cli.js init --host=ci-host.tailnet.ts.net --root="$PWD" --profile=workspace --port=18020 --data-dir="$smokeDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proc = Start-Process -FilePath (Get-Command node).Source -ArgumentList @("$PWD\dist\cli.js", "start", "--data-dir", $smokeDir) -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 2
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify-security.ps1 -Port 18020
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pwsh -NoProfile -File scripts\verify-security.ps1 -Port 18020
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
