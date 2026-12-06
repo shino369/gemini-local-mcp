@@ -242,8 +242,12 @@ async function completeFullOAuthFlow(
   });
   expect(authGet.status).toBe(200);
   expect(authGet.headers["x-frame-options"]).toBe("DENY");
+  expect(authGet.headers["referrer-policy"]).toBe("same-origin");
   expect(authGet.headers["content-security-policy"]).toContain(
     "frame-ancestors 'none'",
+  );
+  expect(authGet.headers["content-security-policy"]).toContain(
+    "https://gemini.google.com",
   );
   const csrf = extractCsrf(authGet.body);
 
