@@ -984,14 +984,16 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
 
   it("review regressions: Read deny applies to search_files, broad search truncates cleanly, anonymous floods cannot DoS legit refresh, __proto__ returns 401, and client rotation invalidates old tokens", async () => {
     const f = await setupFixture({
-      extraDeny: ["Read(**/private/**)"],
+      extraDeny: ["Read(**/secret-notes/**)"],
     });
     const flow = await completeFullOAuthFlow(f);
 
     // 1. User Read(...) deny rule blocks both direct-file and directory search_files (#2)
-    fs.mkdirSync(path.join(f.workspaceDir, "private"), { recursive: true });
+    fs.mkdirSync(path.join(f.workspaceDir, "secret-notes"), {
+      recursive: true,
+    });
     fs.writeFileSync(
-      path.join(f.workspaceDir, "private", "diary.txt"),
+      path.join(f.workspaceDir, "secret-notes", "diary.txt"),
       "my bank PIN is 4321\n",
       "utf8",
     );
@@ -1001,7 +1003,7 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       method: "tools/call",
       params: {
         name: "search_files",
-        arguments: { path: "private/diary.txt", query: "PIN" },
+        arguments: { path: "secret-notes/diary.txt", query: "PIN" },
       },
     });
     const directRes = directSearch.json.result as {

@@ -115,10 +115,10 @@ describe("pathGuard", () => {
     };
 
     expect(resolveSafePath("hello.txt", baseOpts)).toBe(
-      fs.realpathSync(path.join(workspace, "hello.txt")),
+      fs.realpathSync.native(path.join(workspace, "hello.txt")),
     );
     expect(resolveSafePath(".env.example", baseOpts)).toBe(
-      fs.realpathSync(path.join(workspace, ".env.example")),
+      fs.realpathSync.native(path.join(workspace, ".env.example")),
     );
     expect(() => resolveSafePath(".env", baseOpts)).toThrow(/sensitive/i);
     expect(() => resolveSafePath(".ssh/config", baseOpts)).toThrow(
@@ -242,7 +242,9 @@ describe("pathGuard", () => {
       enforceAllowedRoots: true,
       mustExist: false,
     });
-    expect(isPathInsideDir(resolved, fs.realpathSync(workspace))).toBe(true);
+    expect(isPathInsideDir(resolved, fs.realpathSync.native(workspace))).toBe(
+      true,
+    );
 
     expect(() =>
       resolveSafePath("../escape/output.md", {
@@ -458,15 +460,15 @@ describe("envSanitizer & AuditLogger", () => {
       allowedRoots: [root],
       profile: "workspace",
     });
-    settings.permissions.deny.push("Read(**/private/**)");
+    settings.permissions.deny.push("Read(**/secret-notes/**)");
     const permCtx = { settings, dataDir };
 
-    // Emit >512 KiB of simulated rg lines (including denied private/ hits) and ensure
+    // Emit >512 KiB of simulated rg lines (including denied secret-notes/ hits) and ensure
     // runRipgrepSearch stops cleanly at maxMatches without maxBuffer failure.
     const emitterScript = [
       `const path = require("node:path");`,
       `const root = process.argv[1];`,
-      `for (let i = 1; i <= 50; i++) console.log(path.join(root, "private", "diary.txt") + ":" + i + ":PIN 4321");`,
+      `for (let i = 1; i <= 50; i++) console.log(path.join(root, "secret-notes", "diary.txt") + ":" + i + ":PIN 4321");`,
       `const pad = "x".repeat(200);`,
       `for (let i = 1; i <= 3000; i++) console.log(path.join(root, "src", "f.ts") + ":" + i + ":hello " + pad);`,
     ].join(" ");
