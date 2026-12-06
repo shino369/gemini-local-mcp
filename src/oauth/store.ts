@@ -276,12 +276,16 @@ export class OAuthTokenStore {
 
   getDynamicClient(clientId: string): DynamicClientRecord | null {
     this.syncFromDiskIfChanged();
-    return this.data.dynamicClients[clientId] ?? null;
+    return Object.hasOwn(this.data.dynamicClients, clientId)
+      ? this.data.dynamicClients[clientId]!
+      : null;
   }
 
   verifyDynamicClientSecret(clientId: string, clientSecret: string): boolean {
     this.syncFromDiskIfChanged();
-    const rec = this.data.dynamicClients[clientId];
+    const rec = Object.hasOwn(this.data.dynamicClients, clientId)
+      ? this.data.dynamicClients[clientId]
+      : undefined;
     if (!rec) return false;
     return timingSafeEqualStr(sha256Hex(clientSecret), rec.secretHash);
   }
@@ -311,7 +315,9 @@ export class OAuthTokenStore {
   ): AuthCodeRecord | null {
     this.syncFromDiskIfChanged();
     const hash = sha256Hex(code);
-    const rec = this.data.codes[hash];
+    const rec = Object.hasOwn(this.data.codes, hash)
+      ? this.data.codes[hash]
+      : undefined;
     if (!rec) return null;
     delete this.data.codes[hash];
     this.saveToDisk();
@@ -391,7 +397,9 @@ export class OAuthTokenStore {
   ): AccessTokenRecord | null {
     this.syncFromDiskIfChanged();
     const hash = sha256Hex(token);
-    const rec = this.data.accessTokens[hash];
+    const rec = Object.hasOwn(this.data.accessTokens, hash)
+      ? this.data.accessTokens[hash]
+      : undefined;
     if (!rec) return null;
     if (rec.expSec <= nowSec) {
       delete this.data.accessTokens[hash];
@@ -422,7 +430,9 @@ export class OAuthTokenStore {
     this.purgeExpiredInMemory(nowSec);
 
     const hash = sha256Hex(params.refreshToken);
-    const rec = this.data.refreshTokens[hash];
+    const rec = Object.hasOwn(this.data.refreshTokens, hash)
+      ? this.data.refreshTokens[hash]
+      : undefined;
     if (!rec || rec.clientId !== params.clientId || rec.expSec <= nowSec) {
       return { ok: false, reason: "invalid" };
     }
@@ -430,14 +440,24 @@ export class OAuthTokenStore {
     if (rec.rotatedAtSec !== undefined) {
       const withinGrace =
         params.graceSec > 0 && nowSec - rec.rotatedAtSec <= params.graceSec;
-      if (withinGrace && !rec.graceUsed) {
-        // Invalidate the previously issued child pair so no parallel token chain can exist.
+      const prevChild =
+        rec.childRefreshHash &&
+        Object.hasOwn(this.data.refreshTokens, rec.childRefreshHash)
+          ? this.data.refreshTokens[rec.childRefreshHash]
+          : undefined;
+      // Grace retry only applies if the client never used the previously minted child;
+      // if the child has already been rotated, replaying the parent is token theft.
+      const childUnused =
+        prevChild !== undefined && prevChild.rotatedAtSec === undefined;
+      if (withinGrace && !rec.graceUsed && childUnused) {
+        // Invalidate the previously issued child access token and mark its refresh
+        // token as an already-spent tombstone so presenting the superseded child
+        // triggers reuse_detected and revokes the entire family.
         if (rec.childAccessHash) {
           delete this.data.accessTokens[rec.childAccessHash];
         }
-        if (rec.childRefreshHash) {
-          delete this.data.refreshTokens[rec.childRefreshHash];
-        }
+        prevChild.rotatedAtSec = 0;
+        prevChild.graceUsed = true;
         rec.graceUsed = true;
         const result = this.mintTokenPairInMemory({
           clientId: rec.clientId,
@@ -496,12 +516,16 @@ export class OAuthTokenStore {
   revokeToken(token: string, clientId?: string): boolean {
     this.syncFromDiskIfChanged();
     const hash = sha256Hex(token);
-    const at = this.data.accessTokens[hash];
+    const at = Object.hasOwn(this.data.accessTokens, hash)
+      ? this.data.accessTokens[hash]
+      : undefined;
     if (at && (!clientId || at.clientId === clientId)) {
       this.revokeFamily(at.familyId);
       return true;
     }
-    const rt = this.data.refreshTokens[hash];
+    const rt = Object.hasOwn(this.data.refreshTokens, hash)
+      ? this.data.refreshTokens[hash]
+      : undefined;
     if (rt && (!clientId || rt.clientId === clientId)) {
       this.revokeFamily(rt.familyId);
       return true;

@@ -157,8 +157,10 @@ export function isDeniedByUserRules(
   resolvedPath: string,
 ): string | null {
   const posixTarget = toPosixPath(resolvedPath);
+  // Grep reads file contents, so any user Read(...) deny rule must also block Grep.
+  const tools: PermissionTool[] = tool === "Grep" ? ["Grep", "Read"] : [tool];
   for (const rule of settings.permissions.deny) {
-    if (matchPermissionRule(rule, tool, posixTarget)) {
+    if (tools.some((t) => matchPermissionRule(rule, t, posixTarget))) {
       return rule;
     }
   }

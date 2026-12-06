@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseCliArgs } from "../src/cli.js";
 import { createDefaultSettings, validateBindSafety } from "../src/config.js";
+import { runRipgrepSearch } from "../src/mcp/tools.js";
 import { AuditLogger } from "../src/security/auditLogger.js";
 import { buildSanitizedEnv } from "../src/security/envSanitizer.js";
 import { isPathInsideDir, resolveSafePath } from "../src/security/pathGuard.js";
@@ -114,10 +116,10 @@ describe("pathGuard", () => {
     };
 
     expect(resolveSafePath("hello.txt", baseOpts)).toBe(
-      fs.realpathSync(path.join(workspace, "hello.txt")),
+      fs.realpathSync.native(path.join(workspace, "hello.txt")),
     );
     expect(resolveSafePath(".env.example", baseOpts)).toBe(
-      fs.realpathSync(path.join(workspace, ".env.example")),
+      fs.realpathSync.native(path.join(workspace, ".env.example")),
     );
     expect(() => resolveSafePath(".env", baseOpts)).toThrow(/sensitive/i);
     expect(() => resolveSafePath(".ssh/config", baseOpts)).toThrow(
@@ -241,7 +243,9 @@ describe("pathGuard", () => {
       enforceAllowedRoots: true,
       mustExist: false,
     });
-    expect(isPathInsideDir(resolved, fs.realpathSync(workspace))).toBe(true);
+    expect(isPathInsideDir(resolved, fs.realpathSync.native(workspace))).toBe(
+      true,
+    );
 
     expect(() =>
       resolveSafePath("../escape/output.md", {
@@ -253,6 +257,69 @@ describe("pathGuard", () => {
       }),
     ).toThrow(/outside/i);
   });
+
+  it.runIf(process.platform === "darwin")(
+    "blocks case-variant paths targeting protectedDirs on case-insensitive macOS APFS",
+    () => {
+      const root = makeTempDir("glm-darwin-case-");
+      const workspace = path.join(root, "workspace");
+      const installDir = path.join(workspace, "server-install");
+      fs.mkdirSync(installDir, { recursive: true });
+      fs.writeFileSync(path.join(installDir, "cli.js"), "ORIGINAL\n");
+
+      const opts = {
+        baseDir: workspace,
+        allowedRoots: [workspace],
+        protectedDirs: [installDir],
+        enforceAllowedRoots: true,
+        mustExist: false,
+      };
+      expect(() => resolveSafePath("SERVER-INSTALL/cli.js", opts)).toThrow(
+        /forbidden/i,
+      );
+      expect(() => resolveSafePath("SERVER-INSTALL/new.js", opts)).toThrow(
+        /forbidden/i,
+      );
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "blocks Windows 8.3 short-name aliases for sensitive directories (.git)",
+    () => {
+      const root = makeTempDir("glm-win83-");
+      const workspace = path.join(root, "workspace");
+      const gitDir = path.join(workspace, ".git");
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.writeFileSync(path.join(gitDir, "config"), "[core]\n", "utf8");
+
+      const shortGitDir = execFileSync(
+        "cmd.exe",
+        ["/c", `for %I in ("${gitDir}") do @echo %~sI`],
+        { encoding: "utf8", windowsVerbatimArguments: true },
+      ).trim();
+      const shortBase = path.basename(shortGitDir);
+      if (
+        !shortGitDir ||
+        !fs.existsSync(shortGitDir) ||
+        !shortBase ||
+        shortBase.toLowerCase() === ".git"
+      ) {
+        // Volume has 8.3 short-name generation disabled for this directory.
+        return;
+      }
+
+      const opts = {
+        baseDir: workspace,
+        allowedRoots: [workspace],
+        protectedDirs: [],
+        enforceAllowedRoots: true,
+        mustExist: false,
+      };
+      expect(() =>
+        resolveSafePath(path.join(workspace, shortBase, "config"), opts),
+      ).toThrow(/sensitive/i);
+    },
+  );
 });
 
 describe("permissions engine", () => {
@@ -422,5 +489,73 @@ describe("envSanitizer & AuditLogger", () => {
       expect(content).not.toContain(leaked);
     }
     expect(content).toContain("[REDACTED]");
+  });
+
+  it("streams ripgrep output, filters Read-denied hits, and truncates cleanly past 256 KiB (#2, #4)", async () => {
+    const root = makeTempDir("glm-rg-stream-");
+    const dataDir = makeTempDir("glm-rg-data-");
+    const settings = createDefaultSettings({
+      publicHost: "pc.tailnet.ts.net",
+      allowedRoots: [root],
+      profile: "workspace",
+    });
+    settings.permissions.deny.push("Read(**/secret-notes/**)");
+    const permCtx = { settings, dataDir };
+
+    // Emit >512 KiB of simulated rg lines (including denied secret-notes/ hits) and ensure
+    // runRipgrepSearch stops cleanly at maxMatches without maxBuffer failure.
+    const emitterScript = [
+      `const path = require("node:path");`,
+      `const root = process.argv[1];`,
+      `for (let i = 1; i <= 50; i++) console.log(path.join(root, "secret-notes", "diary.txt") + ":" + i + ":PIN 4321");`,
+      `const pad = "x".repeat(200);`,
+      `for (let i = 1; i <= 3000; i++) console.log(path.join(root, "src", "f.ts") + ":" + i + ":hello " + pad);`,
+    ].join(" ");
+
+    const lines = await runRipgrepSearch({
+      rgCommand: process.execPath,
+      rgArgs: ["-e", emitterScript, root],
+      targetPath: root,
+      targetIsFile: false,
+      permCtx,
+      maxMatches: 25,
+      timeoutMs: 10_000,
+    });
+    expect(lines.length).toBe(25);
+    expect(lines.every((l) => !l.includes("diary.txt"))).toBe(true);
+    expect(lines[0]).toContain("f.ts:1:hello");
+
+    // Exit code 2 with partial matches (e.g. one unreadable file) returns those matches,
+    // while exit code 2 with zero matches (e.g. invalid regex) still surfaces an error.
+    const partialExit2 = await runRipgrepSearch({
+      rgCommand: process.execPath,
+      rgArgs: [
+        "-e",
+        `const p=require("node:path"); console.log(p.join(process.argv[1],"ok.txt")+":1:hello"); console.error("rg: locked.txt: Permission denied"); process.exit(2);`,
+        root,
+      ],
+      targetPath: root,
+      targetIsFile: false,
+      permCtx,
+      maxMatches: 25,
+      timeoutMs: 10_000,
+    });
+    expect(partialExit2).toHaveLength(1);
+    expect(partialExit2[0]).toContain("ok.txt:1:hello");
+
+    await expect(
+      runRipgrepSearch({
+        rgCommand: process.execPath,
+        rgArgs: [
+          "-e",
+          `console.error("rg: regex parse error"); process.exit(2);`,
+        ],
+        targetPath: root,
+        targetIsFile: false,
+        permCtx,
+        maxMatches: 25,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toThrow(/regex parse error/i);
   });
 });

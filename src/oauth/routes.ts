@@ -155,7 +155,7 @@ export class OAuthGateway {
   private readonly audit: AuditLogger;
   private readonly authFailLimiter: SlidingWindowRateLimiter;
   private readonly dcrLimiter: SlidingWindowRateLimiter;
-  private readonly tokenLimiter: SlidingWindowRateLimiter;
+  private readonly clientAuthFailLimiter: SlidingWindowRateLimiter;
   private readonly publicBase: string;
   private readonly resourceUrl: string;
 
@@ -190,7 +190,7 @@ export class OAuthGateway {
       this.settings.oauth.dcrWindowSec,
       this.settings.oauth.dcrMaxPerWindow,
     );
-    this.tokenLimiter = new SlidingWindowRateLimiter(60, 60);
+    this.clientAuthFailLimiter = new SlidingWindowRateLimiter(60, 60);
   }
 
   /**
@@ -239,7 +239,7 @@ export class OAuthGateway {
     const token = extractBearerToken(req);
     if (!token) return { ok: false };
     const rec = this.store.verifyAccessToken(token);
-    if (!rec) return { ok: false };
+    if (!rec || !this.lookupClient(rec.clientId)) return { ok: false };
     const scopes = normalizeScopes(rec.scope) ?? [...SCOPES];
     return { ok: true, clientId: rec.clientId, scopes };
   }
@@ -920,12 +920,20 @@ ${authSection}
     return new URLSearchParams(raw.toString("utf8"));
   }
 
-  private async handleTokenPost(
-    req: IncomingMessage,
+  private rejectUnauthenticatedClient(
     res: ServerResponse,
-  ): Promise<void> {
-    const rate = this.tokenLimiter.isLimited();
+    action: "token" | "revoke",
+    auth: { clientId: string; usedBasic: boolean },
+  ): void {
+    const rate = this.clientAuthFailLimiter.isLimited();
     if (rate.limited) {
+      this.audit.log({
+        category: "oauth",
+        action,
+        decision: "deny",
+        reason: "rate_limited",
+        clientId: auth.clientId || undefined,
+      });
       sendJson(
         res,
         429,
@@ -934,8 +942,28 @@ ${authSection}
       );
       return;
     }
-    this.tokenLimiter.record();
+    this.clientAuthFailLimiter.record();
+    this.audit.log({
+      category: "oauth",
+      action,
+      decision: "deny",
+      reason: "invalid_client",
+      clientId: auth.clientId || undefined,
+    });
+    sendJson(
+      res,
+      401,
+      { error: "invalid_client" },
+      auth.usedBasic
+        ? { "WWW-Authenticate": 'Basic realm="gemini-local-mcp"' }
+        : undefined,
+    );
+  }
 
+  private async handleTokenPost(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
     let params: URLSearchParams | null;
     try {
       params = await this.readFormOrJsonParams(req);
@@ -960,21 +988,7 @@ ${authSection}
     const grantType = params.get("grant_type") ?? "";
     const auth = this.authenticateClient(req, params);
     if (!auth.ok) {
-      this.audit.log({
-        category: "oauth",
-        action: "token",
-        decision: "deny",
-        reason: "invalid_client",
-        clientId: auth.clientId || undefined,
-      });
-      sendJson(
-        res,
-        401,
-        { error: "invalid_client" },
-        auth.usedBasic
-          ? { "WWW-Authenticate": 'Basic realm="gemini-local-mcp"' }
-          : undefined,
-      );
+      this.rejectUnauthenticatedClient(res, "token", auth);
       return;
     }
 
@@ -1097,18 +1111,6 @@ ${authSection}
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const rate = this.tokenLimiter.isLimited();
-    if (rate.limited) {
-      sendJson(
-        res,
-        429,
-        { error: "too_many_requests" },
-        { "Retry-After": String(rate.retryAfterSec) },
-      );
-      return;
-    }
-    this.tokenLimiter.record();
-
     let params: URLSearchParams | null;
     try {
       params = await this.readFormOrJsonParams(req);
@@ -1132,14 +1134,7 @@ ${authSection}
 
     const auth = this.authenticateClient(req, params);
     if (!auth.ok) {
-      sendJson(
-        res,
-        401,
-        { error: "invalid_client" },
-        auth.usedBasic
-          ? { "WWW-Authenticate": 'Basic realm="gemini-local-mcp"' }
-          : undefined,
-      );
+      this.rejectUnauthenticatedClient(res, "revoke", auth);
       return;
     }
 
