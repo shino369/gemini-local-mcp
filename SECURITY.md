@@ -24,16 +24,16 @@
 
 ## 3. Tool & Execution Boundary (`src/security/pathGuard.ts`, `permissions.ts`, `envSanitizer.ts`)
 
-- **Hardcoded server self-protection**: The server's own data directory (`settings.json`, `secrets.json`, `store.json`, `audit.jsonl`) cannot be read, listed, searched, edited, written, or referenced in shell commands under any profile.
+- **Hardcoded server self-protection**: The server's own data directory (`settings.json`, `secrets.json`, `store.json`, `audit.jsonl`) and install directory (`dist/cli.js`, `scripts/`) cannot be read, listed, searched, edited, written, or used as `cwd` by file/task tools under any profile. In `run_shell`, text-based checks for these paths are **best-effort** (see §4).
 - **No self-configuration tool**: There is no `set_config_value` or equivalent tool.
-- **Path normalization & symlink defense**: Resolves symlinks/junctions (walking to the deepest existing ancestor for new writes), blocks UNC paths, Windows Alternate Data Streams, reserved Windows device names, directory prefix collisions (`C:\mcp` vs `C:\mcp-other`), and sensitive files/directories (`.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`, `credentials.json`, browser credential files).
-- **Shell guardrails**: Splits compound commands across `&&`, `||`, `;`, `|`, newlines, `$(...)`, and backticks before evaluating hardcoded blocks and `permissions.deny` rules. Blocks PowerShell `-EncodedCommand` prefix variants (`-e`, `-ec`, `-en`, `-enc`, ...), `iex`, and download-to-shell pipes.
+- **Path normalization & symlink defense**: Canonicalizes paths with `fs.realpathSync.native` (resolving symlinks/junctions, canonical macOS APFS casing, and Windows 8.3 short names while walking to the deepest existing ancestor for new writes), blocks UNC paths, Windows Alternate Data Streams, reserved Windows device names, directory prefix collisions (`C:\mcp` vs `C:\mcp-other`), and sensitive files/directories (`.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`, `credentials.json`, browser credential files).
+- **Shell guardrails (best-effort)**: Splits compound commands across `&&`, `||`, `;`, `|`, newlines, `$(...)`, and backticks before evaluating hardcoded blocks and `permissions.deny` rules. Blocks common patterns like PowerShell `-EncodedCommand` prefix variants (`-e`, `-ec`, `-en`, `-enc`, ...), `iex`, and download-to-shell pipes. Because these checks operate on command text, shell wildcards/globbing (e.g. `cat ~/.gemini-local-m?p/secret?.json`) or variable expansion can bypass them when an unrestricted shell is enabled.
 - **Sanitized child environment**: `run_task` and `run_shell` strip all secret-like and cloud/AI provider variables (`*SECRET*`, `*TOKEN*`, `*KEY*`, `AWS_*`, `GITHUB_*`, `MCP_*`, etc.) before spawning child processes.
 - **Resource & OOM limits**: `read_file` checks file size via `stat` and rejects binary files before reading; `run_shell`/`run_task` cap combined stdout+stderr and terminate the entire process tree (`taskkill /T /F` on Windows) on timeout.
 
 ## 4. Operational Trade-offs & Honest Limits
 
-- **`power` mode with `run_shell` enabled**: Like Claude Code's `--dangerously-skip-permissions` + `settings.json`, pattern-based shell deny rules prevent accidental damage and common exploit patterns, but cannot mathematically guarantee containment against sophisticated indirect prompt injection if a general-purpose shell is enabled.
+- **`power` mode with `run_shell` enabled**: Like Claude Code's `--dangerously-skip-permissions` + `settings.json`, pattern-based shell deny rules are best-effort only — they prevent accidental damage and common exploit patterns, but cannot guarantee containment against indirect prompt injection when a general-purpose shell is enabled. In particular, an arbitrary shell command in `power` mode can use globbing or variable expansion to read `~/.gemini-local-mcp/secrets.json` (including the plaintext `cookieSecret`) or modify `settings.json`.
 - **Recommended operating posture**:
   1. Keep `profile: "workspace"` with `shell.enabled: false` and explicit `tasks` for everyday use.
   2. Avoid browsing untrusted web pages inside the same Gemini session that has local write/shell access.

@@ -78,7 +78,9 @@ export function realpathWithNonExistentLeaf(targetPath: string): string {
 
   while (true) {
     try {
-      const realBase = fs.realpathSync(cursor);
+      // Use native realpath so macOS APFS returns canonical on-disk casing and
+      // Windows expands 8.3 short names (e.g. GIT~1 -> .git).
+      const realBase = fs.realpathSync.native(cursor);
       return trailingSegments.length > 0
         ? path.join(realBase, ...trailingSegments.reverse())
         : realBase;

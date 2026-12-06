@@ -1,8 +1,10 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createDefaultSettings,
@@ -38,6 +40,7 @@ async function setupFixture(opts?: {
   refreshRotationGraceSec?: number;
   shellEnabled?: boolean;
   maxReadBytes?: number;
+  extraDeny?: string[];
 }): Promise<TestFixture> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "glm-e2e-"));
   const workspaceDir = path.join(root, "workspace");
@@ -94,6 +97,9 @@ async function setupFixture(opts?: {
   }
   if (opts?.maxReadBytes !== undefined) {
     settings.limits.maxReadBytes = opts.maxReadBytes;
+  }
+  if (opts?.extraDeny) {
+    settings.permissions.deny.push(...opts.extraDeny);
   }
 
   const secrets: SecretsConfig = {
@@ -596,7 +602,7 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       refresh_token: string;
     };
 
-    // child1's access token AND refresh token must now be dead (no parallel fork!)
+    // child1's access token must now be dead (no parallel fork!).
     const checkChild1At = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -609,12 +615,12 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     expect(checkChild1At.status).toBe(401);
+
+    // Presenting the superseded child1 refresh token triggers reuse_detected
+    // and revokes the entire token family (killing child2's access + refresh too).
     const checkChild1Rt = await refresh(child1.refresh_token);
     expect(checkChild1Rt.status).toBe(400);
 
-    // 3rd refresh with original old token triggers family-wide revocation (kills child2 too)
-    const r3 = await refresh(flow.refreshToken);
-    expect(r3.status).toBe(400);
     const checkChild2At = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -627,6 +633,9 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     expect(checkChild2At.status).toBe(401);
+
+    const checkChild2Rt = await refresh(child2.refresh_token);
+    expect(checkChild2Rt.status).toBe(400);
   });
 
   it("T-08 & T-09: enforces Host/Origin guard, payload limit (413 + Connection: close), and owner_code rate limit (429)", async () => {
@@ -972,4 +981,260 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       );
     }
   });
+
+  it("review regressions: Read deny applies to search_files, broad search truncates cleanly, anonymous floods cannot DoS legit refresh, __proto__ returns 401, and client rotation invalidates old tokens", async () => {
+    const f = await setupFixture({
+      extraDeny: ["Read(**/private/**)"],
+    });
+    const flow = await completeFullOAuthFlow(f);
+
+    // 1. User Read(...) deny rule blocks both direct-file and directory search_files (#2)
+    fs.mkdirSync(path.join(f.workspaceDir, "private"), { recursive: true });
+    fs.writeFileSync(
+      path.join(f.workspaceDir, "private", "diary.txt"),
+      "my bank PIN is 4321\n",
+      "utf8",
+    );
+    const directSearch = await callMcp(f, flow.accessToken, {
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: {
+        name: "search_files",
+        arguments: { path: "private/diary.txt", query: "PIN" },
+      },
+    });
+    const directRes = directSearch.json.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(directRes.isError).toBe(true);
+    expect(directRes.content[0]!.text).toContain("denied_by_rule");
+
+    const dirSearch = await callMcp(f, flow.accessToken, {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: {
+        name: "search_files",
+        arguments: { path: ".", query: "PIN" },
+      },
+    });
+    const dirRes = dirSearch.json.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(dirRes.isError).toBeUndefined();
+    expect(dirRes.content[0]!.text).toBe("No matches found.");
+
+    // 2. Broad search over >256 KiB of matches returns maxSearchMatches lines instead of failing (#4)
+    const manyDir = path.join(f.workspaceDir, "many");
+    fs.mkdirSync(manyDir, { recursive: true });
+    const repeated = "const hello = 'world';\n".repeat(100);
+    for (let i = 0; i < 300; i++) {
+      fs.writeFileSync(path.join(manyDir, `f${i}.ts`), repeated, "utf8");
+    }
+    const broadSearch = await callMcp(f, flow.accessToken, {
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: {
+        name: "search_files",
+        arguments: { path: "many", query: "hello" },
+      },
+    });
+    const broadRes = broadSearch.json.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(broadRes.isError).toBeUndefined();
+    const returnedLines = broadRes.content[0]!.text.split("\n").filter(Boolean);
+    expect(returnedLines.length).toBe(f.cfg.settings.limits.maxSearchMatches);
+
+    // 3. client_id=__proto__ / constructor returns 401 (never 500) (#8)
+    for (const protoId of ["__proto__", "constructor"]) {
+      const protoResp = await rawRequest({
+        port: f.running.port,
+        method: "POST",
+        path: "/oauth/token",
+        headers: {
+          Host: f.publicHost,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: protoId,
+          client_secret: "x",
+          refresh_token: "x",
+        }).toString(),
+      });
+      expect(protoResp.status).toBe(401);
+    }
+
+    // 4. 60+ anonymous /oauth/token requests trigger 429 for anonymous traffic,
+    //    but a legit authenticated refresh still returns 200 (#3)
+    for (let i = 0; i < 62; i++) {
+      const anon = await rawRequest({
+        port: f.running.port,
+        method: "POST",
+        path: "/oauth/token",
+        headers: {
+          Host: f.publicHost,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ grant_type: "refresh_token" }).toString(),
+      });
+      expect([401, 429]).toContain(anon.status);
+    }
+    const throttledAnon = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/oauth/token",
+      headers: {
+        Host: f.publicHost,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ grant_type: "refresh_token" }).toString(),
+    });
+    expect(throttledAnon.status).toBe(429);
+    expect(throttledAnon.headers["retry-after"]).toBeDefined();
+
+    const legitRefresh = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/oauth/token",
+      headers: {
+        Host: f.publicHost,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: f.clientId,
+        client_secret: f.clientSecret,
+        refresh_token: flow.refreshToken,
+      }).toString(),
+    });
+    expect(legitRefresh.status).toBe(200);
+    const refreshed = JSON.parse(legitRefresh.body) as {
+      access_token: string;
+    };
+
+    // 5. Rewriting secrets.json with a new clientId invalidates old access tokens on /mcp (#6)
+    const rotatedSecrets: SecretsConfig = {
+      ...f.cfg.secrets,
+      clientId: "gemini_mcp_newclient",
+      clientSecretHash: sha256Hex("sec_new_client_secret_value"),
+      cookieSecret: `ck_${"b".repeat(40)}`,
+    };
+    fs.writeFileSync(
+      f.cfg.secretsPath,
+      JSON.stringify(rotatedSecrets, null, 2),
+      "utf8",
+    );
+    const afterSecretsRewrite = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/mcp",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${refreshed.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 23, method: "tools/list" }),
+    });
+    expect(afterSecretsRewrite.status).toBe(401);
+
+    // 6. CLI `init --force` also clears store.json (#6)
+    const distCli = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "dist",
+      "cli.js",
+    );
+    if (fs.existsSync(distCli)) {
+      execFileSync(
+        process.execPath,
+        [
+          distCli,
+          "init",
+          "--force",
+          "--host",
+          f.publicHost,
+          "--root",
+          f.workspaceDir,
+          "--data-dir",
+          f.dataDir,
+        ],
+        { stdio: "ignore" },
+      );
+      const clearedStore = new OAuthTokenStore(f.cfg.storePath);
+      expect(clearedStore.stats().activeAccessTokens).toBe(0);
+      expect(clearedStore.stats().activeRefreshTokens).toBe(0);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "edit_file and write_file preserve existing POSIX file mode (+x) (#7)",
+    async () => {
+      const f = await setupFixture();
+      const flow = await completeFullOAuthFlow(f);
+      const scriptPath = path.join(f.workspaceDir, "run.sh");
+      fs.writeFileSync(scriptPath, "#!/bin/sh\necho old\n", { mode: 0o755 });
+      fs.chmodSync(scriptPath, 0o755);
+
+      const editResp = await callMcp(f, flow.accessToken, {
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: {
+          name: "edit_file",
+          arguments: { path: "run.sh", oldString: "old", newString: "new" },
+        },
+      });
+      expect(
+        (editResp.json.result as { isError?: boolean }).isError,
+      ).toBeUndefined();
+      expect(fs.statSync(scriptPath).mode & 0o777).toBe(0o755);
+
+      const writeResp = await callMcp(f, flow.accessToken, {
+        jsonrpc: "2.0",
+        id: 31,
+        method: "tools/call",
+        params: {
+          name: "write_file",
+          arguments: { path: "run.sh", content: "#!/bin/sh\necho rewritten\n" },
+        },
+      });
+      expect(
+        (writeResp.json.result as { isError?: boolean }).isError,
+      ).toBeUndefined();
+      expect(fs.statSync(scriptPath).mode & 0o777).toBe(0o755);
+    },
+  );
+
+  it.runIf(process.platform === "darwin")(
+    "write_file blocks case-variant path targeting serverInstallDir on macOS APFS (#1)",
+    async () => {
+      const f = await setupFixture();
+      const flow = await completeFullOAuthFlow(f);
+      const upperResp = await callMcp(f, flow.accessToken, {
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: {
+          name: "write_file",
+          arguments: { path: "SERVER-INSTALL/cli.js", content: "PWNED\n" },
+        },
+      });
+      const res = upperResp.json.result as {
+        isError?: boolean;
+        content: Array<{ text: string }>;
+      };
+      expect(res.isError).toBe(true);
+      expect(res.content[0]!.text).toContain("PROTECTED_SERVER_DIRECTORY");
+      expect(
+        fs.readFileSync(path.join(f.serverInstallDir, "cli.js"), "utf8"),
+      ).toBe("SERVER_INSTALL_SECRET\n");
+    },
+  );
 });

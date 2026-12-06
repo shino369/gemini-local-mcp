@@ -328,6 +328,10 @@ function cmdInit(flags: Record<string, string | boolean>): void {
 
   writeRestrictedJson(settingsPath, settings);
   writeRestrictedJson(secretsPath, secrets);
+  const storePath = path.join(dataDir, "store.json");
+  if (force && fs.existsSync(storePath)) {
+    new OAuthTokenStore(storePath).revokeAll();
+  }
 
   printCredentialsBox({
     publicHost: settings.publicHost,

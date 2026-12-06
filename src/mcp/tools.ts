@@ -1,9 +1,9 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Settings } from "../config.js";
@@ -22,8 +22,6 @@ import {
   isDeniedByUserRules,
   type PermissionContext,
 } from "../security/permissions.js";
-
-const execFileAsync = promisify(execFile);
 
 const DEFAULT_SKIP_DIRS = new Set([
   ".git",
@@ -109,9 +107,13 @@ async function atomicWriteFile(
   filePath: string,
   content: string,
 ): Promise<void> {
+  const prev = await fsp.stat(filePath).catch(() => null);
   const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
     await fsp.writeFile(tmp, content, "utf8");
+    if (prev && process.platform !== "win32") {
+      await fsp.chmod(tmp, prev.mode & 0o7777);
+    }
     const maxAttempts = process.platform === "win32" ? 5 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
@@ -386,31 +388,147 @@ async function nodeFallbackSearch(params: {
   return matches;
 }
 
-function filterRgOutputLines(
-  rawLines: string[],
+function isRgLineAllowed(
+  line: string,
   targetPath: string,
   targetIsFile: boolean,
   permCtx: PermissionContext,
-  maxMatches: number,
-): string[] {
-  const out: string[] = [];
-  for (const line of rawLines) {
-    if (out.length >= maxMatches) break;
-    if (!targetIsFile) {
-      // rg with --with-filename outputs "<path>:<line>:<text>" (Windows drive letter C:\... has a colon at index 1).
-      const m = line.match(/^((?:[a-zA-Z]:)?[^:]+):(\d+):/);
-      if (m?.[1]) {
-        const matchedFile = path.isAbsolute(m[1])
-          ? m[1]
-          : path.resolve(targetPath, m[1]);
-        if (isPathBlockedForTraversal(matchedFile, permCtx, "Grep")) {
-          continue;
+): boolean {
+  if (targetIsFile) return true;
+  // rg with --with-filename outputs "<path>:<line>:<text>" (Windows drive letter C:\... has a colon at index 1).
+  const m = line.match(/^((?:[a-zA-Z]:)?[^:]+):(\d+):/);
+  if (m?.[1]) {
+    const matchedFile = path.isAbsolute(m[1])
+      ? m[1]
+      : path.resolve(targetPath, m[1]);
+    if (isPathBlockedForTraversal(matchedFile, permCtx, "Grep")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function runRipgrepSearch(params: {
+  rgCommand?: string;
+  rgArgs: string[];
+  targetPath: string;
+  targetIsFile: boolean;
+  permCtx: PermissionContext;
+  maxMatches: number;
+  timeoutMs: number;
+}): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(params.rgCommand ?? "rg", params.rgArgs, {
+      shell: false,
+      env: buildSanitizedEnv(),
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const lines: string[] = [];
+    const decoder = new StringDecoder("utf8");
+    let carry = "";
+    let stderr = "";
+    let stoppedEarly = false;
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    const stopChild = () => {
+      child.stdout?.destroy();
+      if (child.pid !== undefined) {
+        killProcessTree(child.pid);
+      } else {
+        child.kill("SIGKILL");
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, params.timeoutMs);
+
+    const processLine = (rawLine: string) => {
+      if (stoppedEarly) return;
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line.length === 0) return;
+      if (
+        isRgLineAllowed(
+          line,
+          params.targetPath,
+          params.targetIsFile,
+          params.permCtx,
+        )
+      ) {
+        lines.push(line);
+        if (lines.length >= params.maxMatches) {
+          stoppedEarly = true;
+          stopChild();
         }
       }
-    }
-    out.push(line);
-  }
-  return out;
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stoppedEarly) return;
+      carry += decoder.write(chunk);
+      let nlIdx = carry.indexOf("\n");
+      while (nlIdx !== -1 && !stoppedEarly) {
+        const line = carry.slice(0, nlIdx);
+        carry = carry.slice(nlIdx + 1);
+        processLine(line);
+        nlIdx = carry.indexOf("\n");
+      }
+      if (carry.length > 64 * 1024) {
+        carry = carry.slice(0, 64 * 1024);
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 16 * 1024) {
+        stderr += chunk.toString("utf8");
+      }
+    });
+
+    child.on("error", (err) => {
+      finish(() => reject(err));
+    });
+
+    child.on("close", (code) => {
+      if (!stoppedEarly) {
+        carry += decoder.end();
+        if (carry.length > 0) {
+          processLine(carry);
+          carry = "";
+        }
+      }
+      if (timedOut) {
+        finish(() => reject(new Error("ripgrep timed out")));
+        return;
+      }
+      if (stoppedEarly || code === 0) {
+        finish(() => resolve(lines));
+        return;
+      }
+      if (code === 1) {
+        finish(() => resolve([]));
+        return;
+      }
+      finish(() =>
+        reject(
+          new Error(
+            stderr.trim() || `ripgrep exited with code ${String(code)}`,
+          ),
+        ),
+      );
+    });
+  });
 }
 
 export interface RegisterToolsOptions {
@@ -616,6 +734,12 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
       const targetPath = decision.resolvedPath;
       const targetStat = await fsp.stat(targetPath);
       const targetIsFile = targetStat.isFile();
+      if (targetIsFile && targetStat.size > settings.limits.maxReadBytes) {
+        return textResult(
+          `Search error: File size (${targetStat.size} bytes) exceeds search limit (${settings.limits.maxReadBytes} bytes).`,
+          true,
+        );
+      }
       let lines: string[] = [];
 
       let usedRg = false;
@@ -626,6 +750,9 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           "--with-filename",
           "--color",
           "never",
+          "--max-columns",
+          "300",
+          "--max-columns-preview",
           "--max-count",
           String(settings.limits.maxSearchMatches),
           ...(args.isRegex ? [] : ["--fixed-strings"]),
@@ -635,28 +762,18 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           args.query,
           targetPath,
         ];
-        const { stdout } = await execFileAsync("rg", rgArgs, {
-          shell: false,
-          timeout: 10_000,
-          maxBuffer: 256 * 1024,
-          env: buildSanitizedEnv(),
-          windowsHide: true,
-        });
-        const rawLines = stdout.split(/\r?\n/).filter((l) => l.length > 0);
-        lines = filterRgOutputLines(
-          rawLines,
+        lines = await runRipgrepSearch({
+          rgArgs,
           targetPath,
           targetIsFile,
           permCtx,
-          settings.limits.maxSearchMatches,
-        );
+          maxMatches: settings.limits.maxSearchMatches,
+          timeoutMs: 10_000,
+        });
         usedRg = true;
       } catch (err) {
         const e = err as { code?: number | string; message?: string };
-        if (e.code === 1) {
-          lines = [];
-          usedRg = true;
-        } else if (e.code !== "ENOENT") {
+        if (e.code !== "ENOENT") {
           // Only fall back to Node when rg is NOT installed (ENOENT).
           // Do NOT fall back on rg exit code 2 (invalid regex/backref) or timeout!
           return textResult(
