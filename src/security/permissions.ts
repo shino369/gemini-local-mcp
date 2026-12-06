@@ -1,8 +1,6 @@
-import path from "node:path";
 import type { Settings } from "../config.js";
 import {
   PathGuardError,
-  isPathInsideDir,
   realpathWithNonExistentLeaf,
   resolveSafePath,
   toPosixPath,
@@ -62,9 +60,12 @@ const HARD_DENY_SHELL_PATTERNS: Array<{ name: string; re: RegExp }> = [
   },
 ];
 
+// Metacharacters disallowed in strict workspace allowlist shell mode.
+const WORKSPACE_SHELL_FORBIDDEN_META = /[&|;<>`$\n\r(){}[\]*?~\u2010-\u2015]/;
+
 function globToRegex(pattern: string): RegExp {
   const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/[.+^${}()|[\]\\?]/g, "\\$&")
     .replace(/\*\*/g, "<<<DOUBLESTAR>>>")
     .replace(/\*/g, "[^/]*")
     .replace(/<<<DOUBLESTAR>>>/g, ".*");
@@ -72,19 +73,33 @@ function globToRegex(pattern: string): RegExp {
 }
 
 /**
+ * Normalize shell obfuscation tricks:
+ * - PowerShell backtick escapes (`i`ex` -> `iex`)
+ * - cmd caret escapes (`r^m` -> `rm`)
+ * - Unicode dashes (en-dash/em-dash -> ASCII `-`)
+ * - Simple quote splitting (`"r""m"` -> `rm`)
+ */
+export function normalizeShellForInspection(segment: string): string {
+  return segment
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[`^"']/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
  * Split a compound shell command into individual command segments across
- * &&, ||, ;, |, newlines, and extract command substitutions $(...) / `...`.
+ * &&, ||, &, ;, |, newlines, and extract command substitutions $(...), @(...), <(...), (...), `...`.
  */
 export function splitShellSegments(command: string): string[] {
   const segments: string[] = [];
-  const rawParts = command.split(/\r?\n|&&|\|\||;|\|/);
+  const rawParts = command.split(/\r?\n|&&|\|\||&|;|\|/);
   for (const part of rawParts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     segments.push(trimmed);
 
-    // Also inspect command substitutions $(...) and `...`
-    for (const m of trimmed.matchAll(/\$\(([^)]+)\)/g)) {
+    for (const m of trimmed.matchAll(/[$@<>]?\(([^()]+)\)/g)) {
       if (m[1]?.trim()) segments.push(m[1].trim());
     }
     for (const m of trimmed.matchAll(/`([^`]+)`/g)) {
@@ -92,13 +107,6 @@ export function splitShellSegments(command: string): string[] {
     }
   }
   return segments;
-}
-
-/**
- * Strip simple shell quote evasion like `"r""m" -rf /` -> `rm -rf /`.
- */
-function unquoteSimple(segment: string): string {
-  return segment.replace(/["']/g, "").replace(/\s+/g, " ").trim();
 }
 
 export function matchPermissionRule(
@@ -117,12 +125,12 @@ export function matchPermissionRule(
   if (tool === "Shell") {
     const cmdPattern = ruleArg
       .trim()
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/[.+^${}()|[\]\\?]/g, "\\$&")
       .replace(/\*/g, ".*");
     const re = new RegExp(`^${cmdPattern}$`, "i");
     return (
       re.test(normalizedTarget.trim()) ||
-      re.test(unquoteSimple(normalizedTarget))
+      re.test(normalizeShellForInspection(normalizedTarget))
     );
   }
 
@@ -139,6 +147,21 @@ export interface PermissionContext {
   settings: Settings;
   dataDir: string;
   protectedDirs?: string[];
+  grantedScopes?: string[];
+}
+
+export function isDeniedByUserRules(
+  settings: Settings,
+  tool: "Read" | "List" | "Grep" | "Edit" | "Write",
+  resolvedPath: string,
+): string | null {
+  const posixTarget = toPosixPath(resolvedPath);
+  for (const rule of settings.permissions.deny) {
+    if (matchPermissionRule(rule, tool, posixTarget)) {
+      return rule;
+    }
+  }
+  return null;
 }
 
 export function evaluatePathPermission(
@@ -148,6 +171,15 @@ export function evaluatePathPermission(
   mustExist = false,
 ): PermissionDecision {
   const { settings } = ctx;
+
+  // Enforce OAuth scope when present: mutating tools require mcp:write.
+  if (
+    (tool === "Edit" || tool === "Write") &&
+    ctx.grantedScopes &&
+    !ctx.grantedScopes.includes("mcp:write")
+  ) {
+    return { allowed: false, reason: "insufficient_scope:mcp:write" };
+  }
 
   // Profile gate: readonly forbids any write/edit.
   if (
@@ -178,13 +210,10 @@ export function evaluatePathPermission(
     throw err;
   }
 
-  const posixTarget = toPosixPath(resolvedPath);
-
   // 1. Deny rules always win (even in power mode).
-  for (const rule of settings.permissions.deny) {
-    if (matchPermissionRule(rule, tool, posixTarget)) {
-      return { allowed: false, reason: `denied_by_rule:${rule}` };
-    }
+  const deniedRule = isDeniedByUserRules(settings, tool, resolvedPath);
+  if (deniedRule) {
+    return { allowed: false, reason: `denied_by_rule:${deniedRule}` };
   }
 
   // 2. Profile policy.
@@ -192,7 +221,7 @@ export function evaluatePathPermission(
     return { allowed: true, resolvedPath };
   }
 
-  // readonly & workspace: check allowlist (defaults allow Read/List/Grep/Edit/Write inside allowedRoots).
+  const posixTarget = toPosixPath(resolvedPath);
   const allowed = settings.permissions.allow.some((rule) =>
     matchPermissionRule(rule, tool, posixTarget),
   );
@@ -206,6 +235,9 @@ export function evaluateTaskPermission(
   taskName: string,
 ): PermissionDecision {
   const { settings } = ctx;
+  if (ctx.grantedScopes && !ctx.grantedScopes.includes("mcp:write")) {
+    return { allowed: false, reason: "insufficient_scope:mcp:write" };
+  }
   if (settings.profile === "readonly") {
     return { allowed: false, reason: "profile_readonly_blocks_tasks" };
   }
@@ -235,6 +267,9 @@ export function evaluateShellPermission(
 ): PermissionDecision {
   const { settings } = ctx;
 
+  if (ctx.grantedScopes && !ctx.grantedScopes.includes("mcp:write")) {
+    return { allowed: false, reason: "insufficient_scope:mcp:write" };
+  }
   if (settings.profile === "readonly") {
     return { allowed: false, reason: "profile_readonly_blocks_shell" };
   }
@@ -245,33 +280,61 @@ export function evaluateShellPermission(
     return { allowed: false, reason: "empty_command" };
   }
 
-  // Validate cwd if provided.
-  const targetCwd =
-    cwd ?? settings.defaultCwd ?? settings.allowedRoots[0] ?? process.cwd();
-  const realDataDir = realpathWithNonExistentLeaf(ctx.dataDir);
-  const resolvedCwd = realpathWithNonExistentLeaf(path.resolve(targetCwd));
-  if (isPathInsideDir(resolvedCwd, realDataDir)) {
-    return { allowed: false, reason: "PROTECTED_SERVER_DIRECTORY" };
+  // Validate cwd using resolveSafePath so relative cwd resolves from defaultCwd
+  // and protectedDirs / sensitive dirs / UNC / ADS are consistently enforced.
+  const baseDir =
+    settings.defaultCwd ?? settings.allowedRoots[0] ?? process.cwd();
+  const targetCwd = cwd ?? baseDir;
+  let resolvedCwd: string;
+  try {
+    resolvedCwd = resolveSafePath(targetCwd, {
+      baseDir,
+      allowedRoots: settings.allowedRoots,
+      protectedDirs: [ctx.dataDir, ...(ctx.protectedDirs ?? [])],
+      enforceAllowedRoots:
+        settings.profile !== "power" || settings.allowedRoots.length > 0,
+      mustExist: true,
+    });
+  } catch (err) {
+    if (err instanceof PathGuardError) {
+      return {
+        allowed: false,
+        reason:
+          err.code === "OUTSIDE_ALLOWED_ROOTS"
+            ? "CWD_OUTSIDE_ALLOWED_ROOTS"
+            : err.code,
+      };
+    }
+    throw err;
   }
-  if (settings.profile !== "power" || settings.allowedRoots.length > 0) {
-    const insideAllowed = settings.allowedRoots.some((root) =>
-      isPathInsideDir(resolvedCwd, realpathWithNonExistentLeaf(root)),
-    );
-    if (!insideAllowed) {
-      return { allowed: false, reason: "CWD_OUTSIDE_ALLOWED_ROOTS" };
+
+  // Block references to protected directories inside command text (including normalized form).
+  const normalizedFull = normalizeShellForInspection(command);
+  const normCmdLower = toPosixPath(command).toLowerCase();
+  const normStrippedLower = toPosixPath(normalizedFull).toLowerCase();
+  for (const dir of [ctx.dataDir, ...(ctx.protectedDirs ?? [])]) {
+    const realDirLower = toPosixPath(
+      realpathWithNonExistentLeaf(dir),
+    ).toLowerCase();
+    if (
+      normCmdLower.includes(realDirLower) ||
+      normStrippedLower.includes(realDirLower)
+    ) {
+      return {
+        allowed: false,
+        reason: "PROTECTED_SERVER_DIRECTORY_IN_COMMAND",
+      };
     }
   }
 
-  // Block references to server dataDir path directly inside command text.
-  const normCmdLower = toPosixPath(command).toLowerCase();
-  const normDataDirLower = toPosixPath(realDataDir).toLowerCase();
-  if (normCmdLower.includes(normDataDirLower)) {
-    return { allowed: false, reason: "PROTECTED_SERVER_DIRECTORY_IN_COMMAND" };
-  }
-
-  // Check whole command AND every split segment against hardcoded safety patterns.
+  // Check whole command, normalized command, AND every split segment against hardcoded safety patterns.
   const segments = splitShellSegments(command);
-  const candidates = [command, ...segments, ...segments.map(unquoteSimple)];
+  const candidates = [
+    command,
+    normalizedFull,
+    ...segments,
+    ...segments.map(normalizeShellForInspection),
+  ];
 
   for (const candidate of candidates) {
     for (const hardRule of HARD_DENY_SHELL_PATTERNS) {
@@ -281,9 +344,9 @@ export function evaluateShellPermission(
     }
   }
 
-  // Check user deny rules against whole command and every segment.
+  // Check user deny rules against whole command, normalized command, and every segment.
   for (const rule of settings.permissions.deny) {
-    for (const candidate of [command.trim(), ...segments]) {
+    for (const candidate of [command.trim(), normalizedFull, ...segments]) {
       if (matchPermissionRule(rule, "Shell", candidate)) {
         return { allowed: false, reason: `denied_by_rule:${rule}` };
       }
@@ -295,16 +358,20 @@ export function evaluateShellPermission(
     return { allowed: true, resolvedPath: resolvedCwd };
   }
 
-  // Workspace mode: EVERY segment must match at least one allow rule (prevents `git status && evil`).
-  if (segments.length === 0) {
-    return { allowed: false, reason: "empty_command" };
+  // Workspace allowlist mode: forbid shell metacharacters outright (use run_task for complex workflows)
+  // to prevent subexpression/backtick/redirection/backgrounding escapes like `git status @(whoami)` or `git status & evil`.
+  if (WORKSPACE_SHELL_FORBIDDEN_META.test(command)) {
+    return {
+      allowed: false,
+      reason: "shell_metacharacters_forbidden_in_workspace_mode",
+    };
   }
-  const allSegmentsAllowed = segments.every((seg) =>
-    settings.permissions.allow.some((rule) =>
-      matchPermissionRule(rule, "Shell", seg),
-    ),
+
+  const trimmed = command.trim();
+  const allowed = settings.permissions.allow.some((rule) =>
+    matchPermissionRule(rule, "Shell", trimmed),
   );
-  return allSegmentsAllowed
+  return allowed
     ? { allowed: true, resolvedPath: resolvedCwd }
     : { allowed: false, reason: "not_in_allowlist" };
 }

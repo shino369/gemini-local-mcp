@@ -20,6 +20,9 @@ export function buildHttpGuardConfig(params: {
     `localhost:${params.listenPort}`,
     `[::1]:${params.listenPort}`,
   ]);
+  if (!pubHost.includes(":")) {
+    allowedHosts.add(`${pubHost}:443`);
+  }
   if (
     params.listenHost &&
     !allowedHosts.has(`${params.listenHost}:${params.listenPort}`)

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { randomToken, sha256Hex, timingSafeEqualStr } from "./crypto.js";
@@ -34,6 +35,8 @@ export interface RefreshTokenRecord {
   expSec: number;
   rotatedAtSec?: number;
   graceUsed?: boolean;
+  childAccessHash?: string;
+  childRefreshHash?: string;
 }
 
 interface PersistedStore {
@@ -43,6 +46,8 @@ interface PersistedStore {
   accessTokens: Record<string, AccessTokenRecord>;
   refreshTokens: Record<string, RefreshTokenRecord>;
 }
+
+const MAX_ACTIVE_TOKENS_PER_FAMILY = 8;
 
 function emptyStore(): PersistedStore {
   return {
@@ -54,9 +59,32 @@ function emptyStore(): PersistedStore {
   };
 }
 
+function renameSyncWithRetry(src: string, dest: string): void {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+        // Brief busy-wait retry for transient Windows Defender / indexer file locks.
+        const until = Date.now() + 20 * attempt;
+        while (Date.now() < until) {
+          // spin briefly
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export interface TokenIssueResult {
   accessToken: string;
   refreshToken: string;
+  accessHash: string;
+  refreshHash: string;
   expiresIn: number;
   scope: string;
   familyId: string;
@@ -65,6 +93,8 @@ export interface TokenIssueResult {
 export class OAuthTokenStore {
   private readonly filePath: string;
   private data: PersistedStore;
+  private lastMtimeMs = -1;
+  private lastSize = -1;
 
   constructor(filePath: string) {
     this.filePath = path.resolve(filePath);
@@ -74,8 +104,11 @@ export class OAuthTokenStore {
 
   private loadFromDisk(): PersistedStore {
     try {
+      const stat = fs.statSync(this.filePath);
       const raw = fs.readFileSync(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedStore>;
+      this.lastMtimeMs = stat.mtimeMs;
+      this.lastSize = stat.size;
       return {
         version: 1,
         dynamicClients: parsed.dynamicClients ?? {},
@@ -84,33 +117,68 @@ export class OAuthTokenStore {
         refreshTokens: parsed.refreshTokens ?? {},
       };
     } catch {
+      this.lastMtimeMs = -1;
+      this.lastSize = -1;
       return emptyStore();
     }
   }
 
-  private saveToDisk(): void {
-    const tmp = `${this.filePath}.tmp.${process.pid}`;
-    const payload = JSON.stringify(this.data, null, 2);
-    const fd = fs.openSync(
-      tmp,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
-      0o600,
-    );
+  /**
+   * Reload store.json if modified externally (e.g. via CLI `revoke-all` or `rotate-secrets`)
+   * so revocation takes effect immediately in a running server and is never overwritten.
+   */
+  syncFromDiskIfChanged(): void {
     try {
-      fs.writeSync(fd, payload, null, "utf8");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, this.filePath);
-    try {
-      fs.chmodSync(this.filePath, 0o600);
+      const stat = fs.statSync(this.filePath);
+      if (stat.mtimeMs !== this.lastMtimeMs || stat.size !== this.lastSize) {
+        this.data = this.loadFromDisk();
+      }
     } catch {
-      // Windows NTFS ACLs are applied separately.
+      if (this.lastMtimeMs !== -1) {
+        // File was deleted externally -> treat as fully revoked.
+        this.data = emptyStore();
+        this.lastMtimeMs = -1;
+        this.lastSize = -1;
+      }
     }
   }
 
-  purgeExpired(nowSec = Math.floor(Date.now() / 1000)): boolean {
+  private saveToDisk(): void {
+    const suffix = `${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+    const tmp = `${this.filePath}.tmp.${suffix}`;
+    const payload = JSON.stringify(this.data, null, 2);
+    try {
+      const fd = fs.openSync(
+        tmp,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
+        0o600,
+      );
+      try {
+        fs.writeSync(fd, payload, null, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      renameSyncWithRetry(tmp, this.filePath);
+      try {
+        fs.chmodSync(this.filePath, 0o600);
+      } catch {
+        // Windows relies on parent folder NTFS ACL.
+      }
+      const stat = fs.statSync(this.filePath);
+      this.lastMtimeMs = stat.mtimeMs;
+      this.lastSize = stat.size;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  private purgeExpiredInMemory(nowSec: number): boolean {
     let changed = false;
     for (const [h, rec] of Object.entries(this.data.codes)) {
       if (rec.expSec <= nowSec) {
@@ -130,13 +198,37 @@ export class OAuthTokenStore {
         changed = true;
       }
     }
+    return changed;
+  }
+
+  purgeExpired(nowSec = Math.floor(Date.now() / 1000)): boolean {
+    this.syncFromDiskIfChanged();
+    const changed = this.purgeExpiredInMemory(nowSec);
     if (changed) {
       this.saveToDisk();
     }
     return changed;
   }
 
-  // ---- Dynamic clients (only when allowDcr: true) ----
+  private capFamilyTokens(familyId: string): void {
+    const familyAccess = Object.entries(this.data.accessTokens)
+      .filter(([, rec]) => rec.familyId === familyId)
+      .sort((a, b) => a[1].expSec - b[1].expSec);
+    while (familyAccess.length > MAX_ACTIVE_TOKENS_PER_FAMILY) {
+      const [oldestHash] = familyAccess.shift()!;
+      delete this.data.accessTokens[oldestHash];
+    }
+
+    const familyRefresh = Object.entries(this.data.refreshTokens)
+      .filter(([, rec]) => rec.familyId === familyId)
+      .sort((a, b) => a[1].expSec - b[1].expSec);
+    while (familyRefresh.length > MAX_ACTIVE_TOKENS_PER_FAMILY) {
+      const [oldestHash] = familyRefresh.shift()!;
+      delete this.data.refreshTokens[oldestHash];
+    }
+  }
+
+  // ---- Dynamic clients ----
 
   registerDynamicClient(params: {
     redirectUris: string[];
@@ -145,11 +237,11 @@ export class OAuthTokenStore {
     nowSec?: number;
   }): { clientId: string; clientSecret: string } | null {
     const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-    this.purgeExpired(nowSec);
+    this.syncFromDiskIfChanged();
+    this.purgeExpiredInMemory(nowSec);
 
     const existingCount = Object.keys(this.data.dynamicClients).length;
     if (existingCount >= params.maxClients) {
-      // Evict oldest inactive client if possible.
       const activeIds = new Set<string>([
         ...Object.values(this.data.accessTokens).map((r) => r.clientId),
         ...Object.values(this.data.refreshTokens).map((r) => r.clientId),
@@ -183,10 +275,12 @@ export class OAuthTokenStore {
   }
 
   getDynamicClient(clientId: string): DynamicClientRecord | null {
+    this.syncFromDiskIfChanged();
     return this.data.dynamicClients[clientId] ?? null;
   }
 
   verifyDynamicClientSecret(clientId: string, clientSecret: string): boolean {
+    this.syncFromDiskIfChanged();
     const rec = this.data.dynamicClients[clientId];
     if (!rec) return false;
     return timingSafeEqualStr(sha256Hex(clientSecret), rec.secretHash);
@@ -199,7 +293,8 @@ export class OAuthTokenStore {
     ttlSec: number,
     nowSec = Math.floor(Date.now() / 1000),
   ): string {
-    this.purgeExpired(nowSec);
+    this.syncFromDiskIfChanged();
+    this.purgeExpiredInMemory(nowSec);
     const code = randomToken("mcp_code", 24);
     const hash = sha256Hex(code);
     this.data.codes[hash] = {
@@ -214,10 +309,10 @@ export class OAuthTokenStore {
     code: string,
     nowSec = Math.floor(Date.now() / 1000),
   ): AuthCodeRecord | null {
+    this.syncFromDiskIfChanged();
     const hash = sha256Hex(code);
     const rec = this.data.codes[hash];
     if (!rec) return null;
-    // Single-use: delete immediately regardless of expiry.
     delete this.data.codes[hash];
     this.saveToDisk();
     if (rec.expSec <= nowSec) {
@@ -228,6 +323,44 @@ export class OAuthTokenStore {
 
   // ---- Access & Refresh tokens (stored hashed) ----
 
+  private mintTokenPairInMemory(params: {
+    clientId: string;
+    scope: string;
+    accessTtlSec: number;
+    refreshTtlSec: number;
+    familyId: string;
+    nowSec: number;
+  }): TokenIssueResult {
+    const accessToken = randomToken("mcp_at", 32);
+    const refreshToken = randomToken("mcp_rt", 32);
+    const accessHash = sha256Hex(accessToken);
+    const refreshHash = sha256Hex(refreshToken);
+
+    this.data.accessTokens[accessHash] = {
+      clientId: params.clientId,
+      familyId: params.familyId,
+      scope: params.scope,
+      expSec: params.nowSec + params.accessTtlSec,
+    };
+    this.data.refreshTokens[refreshHash] = {
+      clientId: params.clientId,
+      familyId: params.familyId,
+      scope: params.scope,
+      expSec: params.nowSec + params.refreshTtlSec,
+    };
+    this.capFamilyTokens(params.familyId);
+
+    return {
+      accessToken,
+      refreshToken,
+      accessHash,
+      refreshHash,
+      expiresIn: params.accessTtlSec,
+      scope: params.scope,
+      familyId: params.familyId,
+    };
+  }
+
   issueTokenPair(params: {
     clientId: string;
     scope: string;
@@ -237,37 +370,26 @@ export class OAuthTokenStore {
     nowSec?: number;
   }): TokenIssueResult {
     const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+    this.syncFromDiskIfChanged();
+    this.purgeExpiredInMemory(nowSec);
     const familyId = params.familyId ?? randomToken("fam", 12);
-    const accessToken = randomToken("mcp_at", 32);
-    const refreshToken = randomToken("mcp_rt", 32);
-
-    this.data.accessTokens[sha256Hex(accessToken)] = {
+    const result = this.mintTokenPairInMemory({
       clientId: params.clientId,
-      familyId,
       scope: params.scope,
-      expSec: nowSec + params.accessTtlSec,
-    };
-    this.data.refreshTokens[sha256Hex(refreshToken)] = {
-      clientId: params.clientId,
+      accessTtlSec: params.accessTtlSec,
+      refreshTtlSec: params.refreshTtlSec,
       familyId,
-      scope: params.scope,
-      expSec: nowSec + params.refreshTtlSec,
-    };
+      nowSec,
+    });
     this.saveToDisk();
-
-    return {
-      accessToken,
-      refreshToken,
-      expiresIn: params.accessTtlSec,
-      scope: params.scope,
-      familyId,
-    };
+    return result;
   }
 
   verifyAccessToken(
     token: string,
     nowSec = Math.floor(Date.now() / 1000),
   ): AccessTokenRecord | null {
+    this.syncFromDiskIfChanged();
     const hash = sha256Hex(token);
     const rec = this.data.accessTokens[hash];
     if (!rec) return null;
@@ -281,7 +403,9 @@ export class OAuthTokenStore {
 
   /**
    * Rotate a refresh token with a short grace window for transient client retries.
-   * Reuse outside the grace window (or second reuse) revokes the entire token family.
+   * On a grace-window retry, the previously minted child pair is invalidated first
+   * (so a stolen token cannot fork a parallel live chain). Any replay outside grace
+   * or after the single grace retry revokes the entire token family.
    */
   rotateRefreshToken(params: {
     refreshToken: string;
@@ -294,6 +418,9 @@ export class OAuthTokenStore {
     | { ok: true; result: TokenIssueResult }
     | { ok: false; reason: "invalid" | "reuse_detected"; familyId?: string } {
     const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+    this.syncFromDiskIfChanged();
+    this.purgeExpiredInMemory(nowSec);
+
     const hash = sha256Hex(params.refreshToken);
     const rec = this.data.refreshTokens[hash];
     if (!rec || rec.clientId !== params.clientId || rec.expSec <= nowSec) {
@@ -304,8 +431,15 @@ export class OAuthTokenStore {
       const withinGrace =
         params.graceSec > 0 && nowSec - rec.rotatedAtSec <= params.graceSec;
       if (withinGrace && !rec.graceUsed) {
+        // Invalidate the previously issued child pair so no parallel token chain can exist.
+        if (rec.childAccessHash) {
+          delete this.data.accessTokens[rec.childAccessHash];
+        }
+        if (rec.childRefreshHash) {
+          delete this.data.refreshTokens[rec.childRefreshHash];
+        }
         rec.graceUsed = true;
-        const result = this.issueTokenPair({
+        const result = this.mintTokenPairInMemory({
           clientId: rec.clientId,
           scope: rec.scope,
           accessTtlSec: params.accessTtlSec,
@@ -313,16 +447,17 @@ export class OAuthTokenStore {
           familyId: rec.familyId,
           nowSec,
         });
+        rec.childAccessHash = result.accessHash;
+        rec.childRefreshHash = result.refreshHash;
+        this.saveToDisk();
         return { ok: true, result };
       }
-      // Theft / replay detected: revoke entire family!
       this.revokeFamily(rec.familyId);
       return { ok: false, reason: "reuse_detected", familyId: rec.familyId };
     }
 
-    // Mark current token rotated (kept until expSec to detect replays).
     rec.rotatedAtSec = nowSec;
-    const result = this.issueTokenPair({
+    const result = this.mintTokenPairInMemory({
       clientId: rec.clientId,
       scope: rec.scope,
       accessTtlSec: params.accessTtlSec,
@@ -330,6 +465,9 @@ export class OAuthTokenStore {
       familyId: rec.familyId,
       nowSec,
     });
+    rec.childAccessHash = result.accessHash;
+    rec.childRefreshHash = result.refreshHash;
+    this.saveToDisk();
     return { ok: true, result };
   }
 
@@ -353,17 +491,18 @@ export class OAuthTokenStore {
   }
 
   /**
-   * RFC 7009 token revocation: revokes the token and its entire family if matched.
+   * RFC 7009 token revocation scoped to the authenticated clientId.
    */
-  revokeToken(token: string): boolean {
+  revokeToken(token: string, clientId?: string): boolean {
+    this.syncFromDiskIfChanged();
     const hash = sha256Hex(token);
     const at = this.data.accessTokens[hash];
-    if (at) {
+    if (at && (!clientId || at.clientId === clientId)) {
       this.revokeFamily(at.familyId);
       return true;
     }
     const rt = this.data.refreshTokens[hash];
-    if (rt) {
+    if (rt && (!clientId || rt.clientId === clientId)) {
       this.revokeFamily(rt.familyId);
       return true;
     }

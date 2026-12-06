@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 
-const HARD_DENIED_BASENAMES: RegExp[] = [
+export const HARD_DENIED_BASENAMES: RegExp[] = [
   /^\.env$/i,
   /^\.env\.(?!example$|sample$|template$).+/i,
   /\.pem$/i,
@@ -24,7 +24,8 @@ const HARD_DENIED_BASENAMES: RegExp[] = [
   /^local state$/i,
 ];
 
-const HARD_DENIED_DIR_SEGMENTS: RegExp[] = [
+export const HARD_DENIED_DIR_SEGMENTS: RegExp[] = [
+  /^\.git$/i,
   /^\.ssh$/i,
   /^\.aws$/i,
   /^\.gnupg$/i,
@@ -102,13 +103,17 @@ export function hasSensitivePathComponent(resolvedPath: string): string | null {
     .filter((s) => s.length > 0);
   if (parts.length === 0) return null;
 
-  const base = parts[parts.length - 1]!;
+  // Strip Windows trailing dots/spaces when checking sensitive names as defense in depth.
+  const normalizeSeg = (s: string) =>
+    process.platform === "win32" ? s.replace(/[. ]+$/, "") : s;
+  const base = normalizeSeg(parts[parts.length - 1]!);
   for (const re of HARD_DENIED_BASENAMES) {
     if (re.test(base)) {
       return `sensitive_file:${base}`;
     }
   }
-  for (const segment of parts) {
+  for (const rawSeg of parts) {
+    const segment = normalizeSeg(rawSeg);
     for (const re of HARD_DENIED_DIR_SEGMENTS) {
       if (re.test(segment)) {
         return `sensitive_directory:${segment}`;
@@ -142,15 +147,27 @@ export function resolveSafePath(
       "Path contains illegal control characters.",
     );
   }
-  // Block UNC network paths (\\server\share) and Windows extended prefixes (\\?\...)
-  if (/^(\\\\|\/\/)/.test(userPath.trim())) {
+
+  const trimmed = userPath.trim();
+
+  // Block ALL UNC / network paths including mixed slashes (\\, //, /\, \/).
+  if (/^[\\/]{2}/.test(trimmed)) {
     throw new PathGuardError(
       "UNC_PATH_BLOCKED",
       "Network / UNC paths are not allowed.",
     );
   }
+
+  // Block Windows drive-relative paths like "C:foo" (missing separator after colon).
+  if (/^[a-zA-Z]:(?![\\/])/.test(trimmed)) {
+    throw new PathGuardError(
+      "DRIVE_RELATIVE_BLOCKED",
+      "Windows drive-relative paths are not allowed.",
+    );
+  }
+
   // Block Windows Alternate Data Streams (e.g. file.txt:hidden), allowing drive letter C:\
-  const withoutDrive = userPath.replace(/^[a-zA-Z]:/, "");
+  const withoutDrive = trimmed.replace(/^[a-zA-Z]:/, "");
   if (withoutDrive.includes(":")) {
     throw new PathGuardError(
       "ADS_BLOCKED",
@@ -158,31 +175,50 @@ export function resolveSafePath(
     );
   }
 
-  const candidate = path.isAbsolute(userPath)
-    ? path.resolve(userPath)
-    : path.resolve(opts.baseDir, userPath);
-
-  const baseName = path.basename(candidate);
-  if (process.platform === "win32" && WINDOWS_RESERVED_NAMES.test(baseName)) {
-    throw new PathGuardError(
-      "RESERVED_DEVICE_NAME",
-      "Windows reserved device names are not allowed.",
-    );
+  // On Windows, reject trailing dots/spaces in any segment (Win32 silently strips them,
+  // enabling bypasses like ".env." or ".ssh./key") and reserved device names in any segment.
+  if (process.platform === "win32") {
+    const rawSegments = userPath.split(/[\\/]+/).filter(Boolean);
+    for (const seg of rawSegments) {
+      if (seg === "." || seg === "..") continue;
+      if (/^[a-zA-Z]:$/.test(seg)) continue;
+      if (/[. ]$/.test(seg)) {
+        throw new PathGuardError(
+          "TRAILING_DOT_OR_SPACE_BLOCKED",
+          "Path segments ending with dots or spaces are not allowed on Windows.",
+        );
+      }
+      const cleaned = seg.replace(/[. ]+$/, "");
+      if (WINDOWS_RESERVED_NAMES.test(cleaned)) {
+        throw new PathGuardError(
+          "RESERVED_DEVICE_NAME",
+          "Windows reserved device names are not allowed.",
+        );
+      }
+    }
   }
 
-  if (opts.mustExist && !fs.existsSync(candidate)) {
-    throw new PathGuardError("NOT_FOUND", `Path does not exist: ${userPath}`);
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(opts.baseDir, trimmed);
+
+  // Double-check resolved candidate cannot touch UNC/SMB before any fs.* call.
+  if (/^[\\/]{2}/.test(candidate)) {
+    throw new PathGuardError(
+      "UNC_PATH_BLOCKED",
+      "Network / UNC paths are not allowed.",
+    );
   }
 
   const realTarget = realpathWithNonExistentLeaf(candidate);
 
-  // 1. Hardcoded protection of server config/secrets/store directories (cannot be bypassed).
+  // 1. Hardcoded protection of server config/secrets/store/install directories (cannot be bypassed).
   for (const protectedDir of opts.protectedDirs) {
     const realProtected = realpathWithNonExistentLeaf(protectedDir);
     if (isPathInsideDir(realTarget, realProtected)) {
       throw new PathGuardError(
         "PROTECTED_SERVER_DIRECTORY",
-        "Access to the MCP server configuration/state directory is forbidden.",
+        "Access to the MCP server configuration/state/install directory is forbidden.",
       );
     }
   }
@@ -214,6 +250,11 @@ export function resolveSafePath(
         "Path resolves outside the configured allowedRoots.",
       );
     }
+  }
+
+  // 4. Existence check AFTER all security boundaries (prevents filesystem existence oracle).
+  if (opts.mustExist && !fs.existsSync(realTarget)) {
+    throw new PathGuardError("NOT_FOUND", `Path does not exist: ${userPath}`);
   }
 
   return realTarget;

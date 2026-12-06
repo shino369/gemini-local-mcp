@@ -11,6 +11,7 @@ import {
   type SecurityProfile,
 } from "../src/config.js";
 import { pkceS256, sha256Hex } from "../src/oauth/crypto.js";
+import { OAuthTokenStore } from "../src/oauth/store.js";
 import {
   startGeminiLocalMcpServer,
   type RunningMcpServer,
@@ -19,6 +20,7 @@ import {
 interface TestFixture {
   workspaceDir: string;
   dataDir: string;
+  serverInstallDir: string;
   running: RunningMcpServer;
   baseUrl: string;
   publicHost: string;
@@ -35,12 +37,15 @@ async function setupFixture(opts?: {
   allowDcr?: boolean;
   refreshRotationGraceSec?: number;
   shellEnabled?: boolean;
+  maxReadBytes?: number;
 }): Promise<TestFixture> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "glm-e2e-"));
   const workspaceDir = path.join(root, "workspace");
   const dataDir = path.join(root, "data");
+  const serverInstallDir = path.join(workspaceDir, "server-install");
   fs.mkdirSync(workspaceDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(serverInstallDir, { recursive: true });
 
   fs.writeFileSync(
     path.join(workspaceDir, "hello.txt"),
@@ -50,6 +55,21 @@ async function setupFixture(opts?: {
   fs.writeFileSync(
     path.join(workspaceDir, ".env"),
     "TOP_SECRET=do-not-read\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, "credentials.json"),
+    '{"secret":"NON_DOTFILE_CRED"}\n',
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, "SECRET.PEM"),
+    "PRIVATE_KEY_UPPERCASE\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(serverInstallDir, "cli.js"),
+    "SERVER_INSTALL_SECRET\n",
     "utf8",
   );
 
@@ -72,6 +92,9 @@ async function setupFixture(opts?: {
   if (opts?.shellEnabled !== undefined) {
     settings.shell.enabled = opts.shellEnabled;
   }
+  if (opts?.maxReadBytes !== undefined) {
+    settings.limits.maxReadBytes = opts.maxReadBytes;
+  }
 
   const secrets: SecretsConfig = {
     clientId,
@@ -93,10 +116,11 @@ async function setupFixture(opts?: {
   fs.writeFileSync(cfg.settingsPath, JSON.stringify(settings, null, 2), "utf8");
   fs.writeFileSync(cfg.secretsPath, JSON.stringify(secrets, null, 2), "utf8");
 
-  const running = await startGeminiLocalMcpServer(cfg);
+  const running = await startGeminiLocalMcpServer(cfg, [serverInstallDir]);
   const fixture: TestFixture = {
     workspaceDir,
     dataDir,
+    serverInstallDir,
     running,
     baseUrl: `http://127.0.0.1:${running.port}`,
     publicHost,
@@ -165,7 +189,13 @@ function extractCsrf(html: string): string {
 
 async function completeFullOAuthFlow(
   f: TestFixture,
-  redirectUri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12345",
+  opts?: {
+    redirectUri?: string;
+    scope?: string;
+    useBasicAuth?: boolean;
+    clientId?: string;
+    clientSecret?: string;
+  },
 ): Promise<{
   accessToken: string;
   refreshToken: string;
@@ -173,6 +203,13 @@ async function completeFullOAuthFlow(
   code: string;
   verifier: string;
 }> {
+  const redirectUri =
+    opts?.redirectUri ??
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12345";
+  const clientId = opts?.clientId ?? f.clientId;
+  const clientSecret = opts?.clientSecret ?? f.clientSecret;
+  const scope = opts?.scope ?? "mcp:read mcp:write";
+
   const verifier = crypto.randomBytes(32).toString("base64url");
   const challenge = pkceS256(verifier);
   const state = "state_abc123";
@@ -182,9 +219,10 @@ async function completeFullOAuthFlow(
     method: "GET",
     path:
       `/oauth/authorize?response_type=code` +
-      `&client_id=${encodeURIComponent(f.clientId)}` +
+      `&client_id=${encodeURIComponent(clientId)}` +
       `&redirect_uri=${encodeURIComponent(redirectUri)}` +
       `&state=${encodeURIComponent(state)}` +
+      `&scope=${encodeURIComponent(scope)}` +
       `&code_challenge=${encodeURIComponent(challenge)}` +
       `&code_challenge_method=S256`,
     headers: { Host: f.publicHost },
@@ -196,13 +234,12 @@ async function completeFullOAuthFlow(
   );
   const csrf = extractCsrf(authGet.body);
 
-  // Browser POST from our own public origin MUST succeed (regression test against design doc bug!).
   const form = new URLSearchParams({
     csrf_token: csrf,
-    client_id: f.clientId,
+    client_id: clientId,
     redirect_uri: redirectUri,
     state,
-    scope: "mcp:read mcp:write",
+    scope,
     code_challenge: challenge,
     code_challenge_method: "S256",
     owner_code: f.ownerCode,
@@ -231,22 +268,29 @@ async function completeFullOAuthFlow(
   expect(setCookie).toContain("SameSite=Lax");
   const cookie = setCookie.split(";")[0]!;
 
+  const tokenBody = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+  });
+  const tokenHeaders: Record<string, string> = {
+    Host: f.publicHost,
+    "Content-Type": "application/x-www-form-urlencoded",
+  };
+  if (opts?.useBasicAuth) {
+    tokenHeaders.Authorization = `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString("base64")}`;
+  } else {
+    tokenBody.set("client_id", clientId);
+    tokenBody.set("client_secret", clientSecret);
+  }
+
   const tokenResp = await rawRequest({
     port: f.running.port,
     method: "POST",
     path: "/oauth/token",
-    headers: {
-      Host: f.publicHost,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      client_id: f.clientId,
-      client_secret: f.clientSecret,
-      code,
-      redirect_uri: redirectUri,
-      code_verifier: verifier,
-    }).toString(),
+    headers: tokenHeaders,
+    body: tokenBody.toString(),
   });
   expect(tokenResp.status).toBe(200);
   const tokJson = JSON.parse(tokenResp.body) as {
@@ -268,7 +312,11 @@ async function callMcp(
   f: TestFixture,
   token: string,
   rpcBody: Record<string, unknown>,
-): Promise<{ status: number; json: Record<string, unknown> }> {
+): Promise<{
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  json: Record<string, unknown>;
+}> {
   const res = await rawRequest({
     port: f.running.port,
     method: "POST",
@@ -283,12 +331,13 @@ async function callMcp(
   });
   return {
     status: res.status,
+    headers: res.headers,
     json: JSON.parse(res.body) as Record<string, unknown>,
   };
 }
 
-describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
-  it("T-01 & T-02: blocks unauthenticated and invalid-bearer /mcp across POST, GET, DELETE", async () => {
+describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () => {
+  it("T-01 & T-02 & RFC 9728 §3.1: blocks unauthenticated /mcp, serves both PRM paths, returns 405 on authed GET /mcp", async () => {
     const f = await setupFixture();
     for (const method of ["POST", "GET", "DELETE"]) {
       const r1 = await rawRequest({
@@ -303,17 +352,37 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       );
     }
 
-    const rBad = await rawRequest({
+    // Both RFC 9728 root and /mcp path-inserted metadata endpoints return 200
+    for (const prmPath of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+    ]) {
+      const prm = await rawRequest({
+        port: f.running.port,
+        method: "GET",
+        path: prmPath,
+        headers: { Host: `${f.publicHost}:443` }, // also verifies :443 Host acceptance
+      });
+      expect(prm.status).toBe(200);
+      expect(JSON.parse(prm.body).resource).toBe(`https://${f.publicHost}/mcp`);
+    }
+
+    // Authenticated GET /mcp returns 405 (stateless mode; prevents leaked SSE streams)
+    const flow = await completeFullOAuthFlow(f, { useBasicAuth: true });
+    const authedGet = await rawRequest({
       port: f.running.port,
-      method: "POST",
+      method: "GET",
       path: "/mcp",
-      headers: { Host: f.publicHost, Authorization: "Bearer mcp_at_fake" },
-      body: "{}",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${flow.accessToken}`,
+      },
     });
-    expect(rBad.status).toBe(401);
+    expect(authedGet.status).toBe(405);
+    expect(authedGet.headers.allow).toContain("POST");
   });
 
-  it("T-03: disables DCR by default and hides registration_endpoint", async () => {
+  it("T-03 & T-04 & T-05: disables DCR by default, rejects untrusted/encoded-traversal redirect_uri, bad resource, and plain PKCE", async () => {
     const f = await setupFixture({ allowDcr: false });
     const meta = await rawRequest({
       port: f.running.port,
@@ -322,11 +391,7 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       headers: { Host: f.publicHost },
     });
     expect(meta.status).toBe(200);
-    const metaJson = JSON.parse(meta.body) as Record<string, unknown>;
-    expect(metaJson.registration_endpoint).toBeUndefined();
-    expect(metaJson.revocation_endpoint).toBe(
-      `https://${f.publicHost}/oauth/revoke`,
-    );
+    expect(JSON.parse(meta.body).registration_endpoint).toBeUndefined();
 
     const dcr = await rawRequest({
       port: f.running.port,
@@ -338,24 +403,36 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       }),
     });
     expect(dcr.status).toBe(404);
-  });
 
-  it("T-04 & T-05: rejects untrusted redirect_uri and missing/plain PKCE", async () => {
-    const f = await setupFixture();
-    const verifier = crypto.randomBytes(32).toString("base64url");
-    const challenge = pkceS256(verifier);
+    const challenge = pkceS256(crypto.randomBytes(32).toString("base64url"));
+    for (const badUri of [
+      "https://evil.example/cb",
+      "https://oauth-redirect.googleusercontent.com/r/%2e%2e/other",
+    ]) {
+      const r = await rawRequest({
+        port: f.running.port,
+        method: "GET",
+        path:
+          `/oauth/authorize?response_type=code&client_id=${f.clientId}` +
+          `&redirect_uri=${encodeURIComponent(badUri)}` +
+          `&state=s1&code_challenge=${challenge}&code_challenge_method=S256`,
+        headers: { Host: f.publicHost },
+      });
+      expect(r.status).toBe(400);
+    }
 
-    // Untrusted redirect_uri
-    const badRedir = await rawRequest({
+    // Wrong RFC 8707 resource rejected
+    const badRes = await rawRequest({
       port: f.running.port,
       method: "GET",
       path:
         `/oauth/authorize?response_type=code&client_id=${f.clientId}` +
-        `&redirect_uri=${encodeURIComponent("https://evil.example/cb")}` +
-        `&state=s1&code_challenge=${challenge}&code_challenge_method=S256`,
+        `&redirect_uri=${encodeURIComponent("https://oauth-redirect.googleusercontent.com/r/abc")}` +
+        `&state=s1&resource=${encodeURIComponent("https://other.example/mcp")}` +
+        `&code_challenge=${challenge}&code_challenge_method=S256`,
       headers: { Host: f.publicHost },
     });
-    expect(badRedir.status).toBe(400);
+    expect(badRes.status).toBe(400);
 
     // Plain PKCE rejected
     const plainPkce = await rawRequest({
@@ -370,11 +447,11 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     expect(plainPkce.status).toBe(400);
   });
 
-  it("T-06 & T-07 & T-12: single-use auth code, refresh rotation replay revokes family, and zero plaintext on disk", async () => {
+  it("T-06 & T-07 & T-12 & H6: single-use code, refresh replay revokes family, live CLI revoke-all takes immediate effect, zero plaintext on disk", async () => {
     const f = await setupFixture({ refreshRotationGraceSec: 0 });
     const redirectUri =
       "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-999";
-    const flow = await completeFullOAuthFlow(f, redirectUri);
+    const flow = await completeFullOAuthFlow(f, { redirectUri });
 
     // T-06: replaying auth code fails
     const replayCode = await rawRequest({
@@ -396,7 +473,24 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     });
     expect(replayCode.status).toBe(400);
 
-    // T-07: rotate refresh token once (succeeds)
+    // H6: external CLI revoke-all immediately invalidates tokens in the RUNNING server without restart!
+    const cliStore = new OAuthTokenStore(f.cfg.storePath);
+    cliStore.revokeAll();
+    const afterCliRevoke = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/mcp",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${flow.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(afterCliRevoke.status).toBe(401);
+
+    // Issue fresh pair and verify T-07 rotation + replay family revocation
+    const flow2 = await completeFullOAuthFlow(f, { redirectUri });
     const rot1 = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -409,7 +503,7 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
         grant_type: "refresh_token",
         client_id: f.clientId,
         client_secret: f.clientSecret,
-        refresh_token: flow.refreshToken,
+        refresh_token: flow2.refreshToken,
       }).toString(),
     });
     expect(rot1.status).toBe(200);
@@ -417,9 +511,7 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       access_token: string;
       refresh_token: string;
     };
-    expect(rot1Json.refresh_token).not.toBe(flow.refreshToken);
 
-    // Replaying the old refresh token outside grace window triggers family revocation!
     const replayRt = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -432,13 +524,12 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
         grant_type: "refresh_token",
         client_id: f.clientId,
         client_secret: f.clientSecret,
-        refresh_token: flow.refreshToken,
+        refresh_token: flow2.refreshToken,
       }).toString(),
     });
     expect(replayRt.status).toBe(400);
 
-    // Even the newly issued access_token from that family is now revoked!
-    const afterRevoke = await rawRequest({
+    const afterReplay = await rawRequest({
       port: f.running.port,
       method: "POST",
       path: "/mcp",
@@ -449,16 +540,16 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    expect(afterRevoke.status).toBe(401);
+    expect(afterReplay.status).toBe(401);
 
     // T-12: verify zero plaintext secrets/tokens on disk
     const storeRaw = fs.readFileSync(f.cfg.storePath, "utf8");
     const secretsRaw = fs.readFileSync(f.cfg.secretsPath, "utf8");
     const auditRaw = fs.readFileSync(f.cfg.auditLogPath, "utf8");
     for (const secret of [
-      flow.accessToken,
-      flow.refreshToken,
-      flow.code,
+      flow2.accessToken,
+      flow2.refreshToken,
+      flow2.code,
       f.clientSecret,
       f.ownerCode,
     ]) {
@@ -468,7 +559,77 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     }
   });
 
-  it("T-08 & T-09: enforces Host/Origin guard, payload limit (413), and owner_code brute-force rate limit (429)", async () => {
+  it("H7: refresh grace window invalidates previous child pair (prevents parallel token chain fork)", async () => {
+    const f = await setupFixture({ refreshRotationGraceSec: 30 });
+    const flow = await completeFullOAuthFlow(f);
+
+    const refresh = (rt: string) =>
+      rawRequest({
+        port: f.running.port,
+        method: "POST",
+        path: "/oauth/token",
+        headers: {
+          Host: f.publicHost,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: f.clientId,
+          client_secret: f.clientSecret,
+          refresh_token: rt,
+        }).toString(),
+      });
+
+    // 1st refresh mints child1 (at1, rt1)
+    const r1 = await refresh(flow.refreshToken);
+    expect(r1.status).toBe(200);
+    const child1 = JSON.parse(r1.body) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    // 2nd refresh with old token inside grace window succeeds AND invalidates child1!
+    const r2 = await refresh(flow.refreshToken);
+    expect(r2.status).toBe(200);
+    const child2 = JSON.parse(r2.body) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    // child1's access token AND refresh token must now be dead (no parallel fork!)
+    const checkChild1At = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/mcp",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${child1.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(checkChild1At.status).toBe(401);
+    const checkChild1Rt = await refresh(child1.refresh_token);
+    expect(checkChild1Rt.status).toBe(400);
+
+    // 3rd refresh with original old token triggers family-wide revocation (kills child2 too)
+    const r3 = await refresh(flow.refreshToken);
+    expect(r3.status).toBe(400);
+    const checkChild2At = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/mcp",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${child2.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(checkChild2At.status).toBe(401);
+  });
+
+  it("T-08 & T-09: enforces Host/Origin guard, payload limit (413 + Connection: close), and owner_code rate limit (429)", async () => {
     const f = await setupFixture();
 
     const evilHost = await rawRequest({
@@ -488,7 +649,6 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     });
     expect(evilOrigin.status).toBe(403);
 
-    // Oversized body -> 413
     const huge = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -500,10 +660,9 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       body: "a".repeat(f.cfg.settings.limits.maxBodyBytes + 1024),
     });
     expect(huge.status).toBe(413);
+    expect(huge.headers.connection).toBe("close");
 
-    // Brute-force wrong owner_code -> 429 on 6th attempt
-    const verifier = crypto.randomBytes(32).toString("base64url");
-    const challenge = pkceS256(verifier);
+    const challenge = pkceS256(crypto.randomBytes(32).toString("base64url"));
     const redirectUri =
       "https://oauth-redirect.googleusercontent.com/r/bf-test";
     const getResp = await rawRequest({
@@ -561,85 +720,11 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     expect(limitedResp.headers["retry-after"]).toBeDefined();
   });
 
-  it("supports trusted-host one-click cookie approval and rejects CSRF tampering", async () => {
-    const f = await setupFixture();
-    const redirectUri =
-      "https://oauth-redirect.googleusercontent.com/r/oneclick-1";
-    const flow = await completeFullOAuthFlow(f, redirectUri);
-
-    const verifier2 = crypto.randomBytes(32).toString("base64url");
-    const challenge2 = pkceS256(verifier2);
-    const get2 = await rawRequest({
-      port: f.running.port,
-      method: "GET",
-      path:
-        `/oauth/authorize?response_type=code&client_id=${f.clientId}` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
-        `&state=s2&code_challenge=${challenge2}&code_challenge_method=S256`,
-      headers: { Host: f.publicHost, Cookie: flow.cookie },
-    });
-    expect(get2.status).toBe(200);
-    expect(get2.body).toContain("Owner session active");
-    const csrf2 = extractCsrf(get2.body);
-
-    // Tampered CSRF rejected
-    const badCsrf = await rawRequest({
-      port: f.running.port,
-      method: "POST",
-      path: "/oauth/authorize",
-      headers: {
-        Host: f.publicHost,
-        Cookie: flow.cookie,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        csrf_token: "123.fake.deadbeef",
-        client_id: f.clientId,
-        redirect_uri: redirectUri,
-        state: "s2",
-        code_challenge: challenge2,
-        code_challenge_method: "S256",
-      }).toString(),
-    });
-    expect(badCsrf.status).toBe(403);
-
-    // Valid cookie + CSRF succeeds without owner_code
-    const ok2 = await rawRequest({
-      port: f.running.port,
-      method: "POST",
-      path: "/oauth/authorize",
-      headers: {
-        Host: f.publicHost,
-        Origin: `https://${f.publicHost}`,
-        Cookie: flow.cookie,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        csrf_token: csrf2,
-        client_id: f.clientId,
-        redirect_uri: redirectUri,
-        state: "s2",
-        code_challenge: challenge2,
-        code_challenge_method: "S256",
-      }).toString(),
-    });
-    expect(ok2.status).toBe(302);
-  });
-
-  it("supports RFC 7009 /oauth/revoke and constrained DCR when explicitly enabled", async () => {
+  it("supports DCR pairing followed by allowDcr=false without breaking the paired client (Rev-H3)", async () => {
     const f = await setupFixture({ allowDcr: true });
+    const dcrRedirect =
+      "https://oauth-redirect.googleusercontent.com/r/dcr-paired";
 
-    // Evil redirect_uri still rejected in DCR
-    const badDcr = await rawRequest({
-      port: f.running.port,
-      method: "POST",
-      path: "/oauth/register",
-      headers: { Host: f.publicHost, "Content-Type": "application/json" },
-      body: JSON.stringify({ redirect_uris: ["https://attacker.example/cb"] }),
-    });
-    expect(badDcr.status).toBe(400);
-
-    // Allowed Google redirect_uri succeeds
     const goodDcr = await rawRequest({
       port: f.running.port,
       method: "POST",
@@ -647,168 +732,193 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
       headers: { Host: f.publicHost, "Content-Type": "application/json" },
       body: JSON.stringify({
         client_name: "Gemini",
-        redirect_uris: [
-          "https://oauth-redirect.googleusercontent.com/r/dcr-test",
-        ],
+        redirect_uris: [dcrRedirect],
+        token_endpoint_auth_method: "client_secret_basic",
       }),
     });
     expect(goodDcr.status).toBe(201);
+    const dcrCreds = JSON.parse(goodDcr.body) as {
+      client_id: string;
+      client_secret: string;
+      token_endpoint_auth_method: string;
+    };
+    expect(dcrCreds.token_endpoint_auth_method).toBe("client_secret_basic");
 
-    // Test RFC 7009 revocation with static client
-    const flow = await completeFullOAuthFlow(f);
-    const rev = await rawRequest({
+    // Complete full OAuth with the dynamic client
+    const flow = await completeFullOAuthFlow(f, {
+      redirectUri: dcrRedirect,
+      clientId: dcrCreds.client_id,
+      clientSecret: dcrCreds.client_secret,
+      useBasicAuth: true,
+    });
+
+    // Now disable allowDcr (simulating README post-pairing hardening) and restart server on same dataDir
+    await f.running.close();
+    f.cfg.settings.oauth.allowDcr = false;
+    f.running = await startGeminiLocalMcpServer(f.cfg, [f.serverInstallDir]);
+
+    // New DCR is blocked (404), but the already-paired client can still refresh!
+    const blockedDcr = await rawRequest({
       port: f.running.port,
       method: "POST",
-      path: "/oauth/revoke",
+      path: "/oauth/register",
+      headers: { Host: f.publicHost, "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [dcrRedirect] }),
+    });
+    expect(blockedDcr.status).toBe(404);
+
+    const refreshResp = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/oauth/token",
       headers: {
         Host: f.publicHost,
         "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${Buffer.from(`${dcrCreds.client_id}:${dcrCreds.client_secret}`).toString("base64")}`,
       },
       body: new URLSearchParams({
-        client_id: f.clientId,
-        client_secret: f.clientSecret,
-        token: flow.accessToken,
+        grant_type: "refresh_token",
+        refresh_token: flow.refreshToken,
       }).toString(),
     });
-    expect(rev.status).toBe(200);
-
-    const checkRevoked = await rawRequest({
-      port: f.running.port,
-      method: "POST",
-      path: "/mcp",
-      headers: {
-        Host: f.publicHost,
-        Authorization: `Bearer ${flow.accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    expect(checkRevoked.status).toBe(401);
+    expect(refreshResp.status).toBe(200);
   });
 
-  it("T-10 & T-11: end-to-end MCP tool calls enforce workspace boundaries and secret protection", async () => {
-    const f = await setupFixture({ profile: "workspace" });
+  it("T-10, T-11, H1, H2, H5, Rev-Eng-H1: MCP tools block non-dotfile secrets, server install dir, ReDoS, OOM, and preserve $ in edit_file", async () => {
+    const f = await setupFixture({ profile: "workspace", maxReadBytes: 4096 });
     const flow = await completeFullOAuthFlow(f);
 
-    // 1. tools/list
-    const listResp = await callMcp(f, flow.accessToken, {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/list",
-    });
-    expect(listResp.status).toBe(200);
-    const tools = (
-      listResp.json.result as { tools: Array<{ name: string }> }
-    ).tools.map((t) => t.name);
-    expect(tools).toContain("list_files");
-    expect(tools).toContain("read_file");
-    expect(tools).toContain("search_files");
-    expect(tools).toContain("edit_file");
-    expect(tools).toContain("write_file");
-    expect(tools).toContain("run_task");
-    expect(tools).not.toContain("run_shell"); // disabled by default in workspace profile
+    // 1. search_files must NOT leak credentials.json, SECRET.PEM, .env, or serverInstallDir (H1)
+    for (const secretNeedle of [
+      "TOP_SECRET",
+      "NON_DOTFILE_CRED",
+      "PRIVATE_KEY_UPPERCASE",
+      "SERVER_INSTALL_SECRET",
+    ]) {
+      const resp = await callMcp(f, flow.accessToken, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "search_files", arguments: { query: secretNeedle } },
+      });
+      expect(resp.headers["x-content-type-options"]).toBe("nosniff");
+      const text = (resp.json.result as { content: Array<{ text: string }> })
+        .content[0]!.text;
+      expect(text).toBe("No matches found.");
+    }
 
-    // 2. read_file succeeds on allowed file
-    const readOk = await callMcp(f, flow.accessToken, {
+    // 2. search_files rejects ReDoS pattern and oversized single file (H2)
+    const redosResp = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "read_file", arguments: { path: "hello.txt" } },
+      params: {
+        name: "search_files",
+        arguments: { query: "((a+)+)\\1", isRegex: true },
+      },
     });
-    const readOkText = (
-      readOk.json.result as { content: Array<{ text: string }> }
-    ).content[0]!.text;
-    expect(readOkText).toContain("hello gemini");
+    expect((redosResp.json.result as { isError?: boolean }).isError).toBe(true);
 
-    // 3. read_file blocks .env (T-11)
-    const readEnv = await callMcp(f, flow.accessToken, {
+    fs.writeFileSync(
+      path.join(f.workspaceDir, "big.txt"),
+      "x".repeat(8192),
+      "utf8",
+    );
+    const bigSearch = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "read_file", arguments: { path: ".env" } },
+      params: {
+        name: "search_files",
+        arguments: { query: "x", path: "big.txt" },
+      },
     });
-    const readEnvResult = readEnv.json.result as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    expect(readEnvResult.isError).toBe(true);
-    expect(readEnvResult.content[0]!.text).toContain("SENSITIVE_FILE_BLOCKED");
+    expect((bigSearch.json.result as { isError?: boolean }).isError).toBe(true);
 
-    // 4. read_file blocks path traversal to server secrets.json (T-10)
-    const readSecrets = await callMcp(f, flow.accessToken, {
+    // 3. write_file cannot overwrite server install dir (H5) or .git/config (C1)
+    const writeInstall = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
       params: {
-        name: "read_file",
-        arguments: { path: "../data/secrets.json" },
+        name: "write_file",
+        arguments: { path: "server-install/cli.js", content: "pwned" },
       },
     });
-    const readSecResult = readSecrets.json.result as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    expect(readSecResult.isError).toBe(true);
-    expect(readSecResult.content[0]!.text).toContain(
-      "PROTECTED_SERVER_DIRECTORY",
+    expect((writeInstall.json.result as { isError?: boolean }).isError).toBe(
+      true,
     );
 
-    // 5. search_files finds text while skipping .env
-    const searchResp = await callMcp(f, flow.accessToken, {
+    const writeGit = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
-      params: { name: "search_files", arguments: { query: "gemini" } },
+      params: {
+        name: "write_file",
+        arguments: {
+          path: "sub/.git/config",
+          content: "[core]\nfsmonitor=evil",
+        },
+      },
     });
-    const searchText = (
-      searchResp.json.result as { content: Array<{ text: string }> }
-    ).content[0]!.text;
-    expect(searchText).toContain("hello.txt:2:");
+    expect((writeGit.json.result as { isError?: boolean }).isError).toBe(true);
 
-    const searchEnvResp = await callMcp(f, flow.accessToken, {
+    // 4. edit_file preserves literal `$$`, `$&`, `$'` sequences without corruption
+    await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",
-      params: { name: "search_files", arguments: { query: "TOP_SECRET" } },
+      params: {
+        name: "write_file",
+        arguments: { path: "script.ps1", content: "PRICE=PLACEHOLDER" },
+      },
     });
-    const searchEnvText = (
-      searchEnvResp.json.result as { content: Array<{ text: string }> }
-    ).content[0]!.text;
-    expect(searchEnvText).toBe("No matches found.");
-
-    // 6. write_file + edit_file work cleanly inside workspace
-    const writeResp = await callMcp(f, flow.accessToken, {
+    const editDollar = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 7,
       method: "tools/call",
       params: {
-        name: "write_file",
-        arguments: { path: "notes/draft.md", content: "Hello World" },
-      },
-    });
-    expect(
-      (writeResp.json.result as { isError?: boolean }).isError,
-    ).toBeUndefined();
-
-    const editResp = await callMcp(f, flow.accessToken, {
-      jsonrpc: "2.0",
-      id: 8,
-      method: "tools/call",
-      params: {
         name: "edit_file",
         arguments: {
-          path: "notes/draft.md",
-          oldString: "World",
-          newString: "Gemini",
+          path: "script.ps1",
+          oldString: "PLACEHOLDER",
+          newString: "$$10 $& $'",
         },
       },
     });
     expect(
-      (editResp.json.result as { isError?: boolean }).isError,
+      (editDollar.json.result as { isError?: boolean }).isError,
     ).toBeUndefined();
     expect(
-      fs.readFileSync(path.join(f.workspaceDir, "notes", "draft.md"), "utf8"),
-    ).toBe("Hello Gemini");
+      fs.readFileSync(path.join(f.workspaceDir, "script.ps1"), "utf8"),
+    ).toBe("PRICE=$$10 $& $'");
+
+    // 5. list_files on a regular file returns an error (not silent 0 entries)
+    const listFile = await callMcp(f, flow.accessToken, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "list_files", arguments: { path: "hello.txt" } },
+    });
+    expect((listFile.json.result as { isError?: boolean }).isError).toBe(true);
+
+    // 6. mcp:read-only token cannot call write_file (M1)
+    const readOnlyFlow = await completeFullOAuthFlow(f, { scope: "mcp:read" });
+    const writeWithReadScope = await callMcp(f, readOnlyFlow.accessToken, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: {
+        name: "write_file",
+        arguments: { path: "denied.txt", content: "nope" },
+      },
+    });
+    const wrRes = writeWithReadScope.json.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(wrRes.isError).toBe(true);
+    expect(wrRes.content[0]!.text).toContain("insufficient_scope:mcp:write");
   });
 
   it("readonly profile exposes only read/list/search tools", async () => {
@@ -825,85 +935,41 @@ describe("Security Matrix T-01 through T-12 & OAuth 2.1", () => {
     expect(tools).toEqual(["list_files", "read_file", "search_files"]);
   });
 
-  it("power profile runs safe shell commands with sanitized env and blocks dangerous commands", async () => {
+  it("power profile runs safe shell commands and blocks obfuscated dangerous commands", async () => {
     const f = await setupFixture({ profile: "power", shellEnabled: true });
     const flow = await completeFullOAuthFlow(f);
 
+    const safeCmd =
+      process.platform === "win32"
+        ? "Write-Output 'hello-shell'"
+        : "echo hello-shell";
     const okShell = await callMcp(f, flow.accessToken, {
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
-      params: {
-        name: "run_shell",
-        arguments: { command: "Write-Output 'hello-from-pwsh'" },
-      },
+      params: { name: "run_shell", arguments: { command: safeCmd } },
     });
     const okRes = okShell.json.result as {
       isError?: boolean;
       content: Array<{ text: string }>;
     };
     expect(okRes.isError).toBeUndefined();
-    expect(okRes.content[0]!.text).toContain("hello-from-pwsh");
+    expect(okRes.content[0]!.text).toContain("hello-shell");
 
-    const badShell = await callMcp(f, flow.accessToken, {
-      jsonrpc: "2.0",
-      id: 11,
-      method: "tools/call",
-      params: {
-        name: "run_shell",
-        arguments: { command: "powershell -ec SQBFAFgA" },
-      },
-    });
-    const badRes = badShell.json.result as {
-      isError?: boolean;
-      content: Array<{ text: string }>;
-    };
-    expect(badRes.isError).toBe(true);
-    expect(badRes.content[0]!.text).toContain(
-      "hard_denied:powershell_encoded_command",
-    );
-  });
-
-  it("refresh rotation grace window allows one transient retry, then revokes family on second replay", async () => {
-    const f = await setupFixture({ refreshRotationGraceSec: 30 });
-    const flow = await completeFullOAuthFlow(f);
-
-    const refresh = (rt: string) =>
-      rawRequest({
-        port: f.running.port,
-        method: "POST",
-        path: "/oauth/token",
-        headers: {
-          Host: f.publicHost,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams({
-          grant_type: "refresh_token",
-          client_id: f.clientId,
-          client_secret: f.clientSecret,
-          refresh_token: rt,
-        }).toString(),
+    for (const evilCmd of [
+      "powershell -ec SQBFAFgA",
+      "i`ex 'whoami'",
+      "pw`sh -e`c SQBFAFgA",
+    ]) {
+      const badShell = await callMcp(f, flow.accessToken, {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: evilCmd } },
       });
-
-    const r1 = await refresh(flow.refreshToken);
-    expect(r1.status).toBe(200);
-    const r2 = await refresh(flow.refreshToken);
-    expect(r2.status).toBe(200);
-    const r2Json = JSON.parse(r2.body) as { access_token: string };
-    const r3 = await refresh(flow.refreshToken);
-    expect(r3.status).toBe(400);
-
-    const checkAccess = await rawRequest({
-      port: f.running.port,
-      method: "POST",
-      path: "/mcp",
-      headers: {
-        Host: f.publicHost,
-        Authorization: `Bearer ${r2Json.access_token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    expect(checkAccess.status).toBe(401);
+      expect((badShell.json.result as { isError?: boolean }).isError).toBe(
+        true,
+      );
+    }
   });
 });

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createDefaultSettings,
   getDefaultDataDir,
@@ -16,7 +18,18 @@ import { OAuthTokenStore } from "./oauth/store.js";
 import { isPathInsideDir } from "./security/pathGuard.js";
 import { startGeminiLocalMcpServer } from "./server.js";
 
-function parseArgs(argv: string[]): {
+const KNOWN_FLAGS = new Set([
+  "host",
+  "root",
+  "profile",
+  "port",
+  "shell",
+  "data-dir",
+  "force",
+  "help",
+]);
+
+export function parseCliArgs(argv: string[]): {
   command: string;
   flags: Record<string, string | boolean>;
 } {
@@ -24,10 +37,30 @@ function parseArgs(argv: string[]): {
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
-    if (arg.startsWith("--")) {
-      const key = arg.slice(2);
+    if (!arg.startsWith("--")) {
+      throw new Error(`Unexpected positional argument: "${arg}".`);
+    }
+    const body = arg.slice(2);
+    const eqIdx = body.indexOf("=");
+    if (eqIdx >= 0) {
+      const key = body.slice(0, eqIdx);
+      const val = body.slice(eqIdx + 1);
+      if (!KNOWN_FLAGS.has(key)) {
+        throw new Error(`Unknown flag: --${key}`);
+      }
+      flags[key] = val;
+    } else {
+      const key = body;
+      if (!KNOWN_FLAGS.has(key)) {
+        throw new Error(`Unknown flag: --${key}`);
+      }
       const next = rest[i + 1];
-      if (next && !next.startsWith("--")) {
+      if (
+        key !== "force" &&
+        key !== "help" &&
+        next !== undefined &&
+        !next.startsWith("--")
+      ) {
         flags[key] = next;
         i++;
       } else {
@@ -36,6 +69,10 @@ function parseArgs(argv: string[]): {
     }
   }
   return { command, flags };
+}
+
+function getServerPackageRoot(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 }
 
 function detectTailscaleHost(): string | null {
@@ -67,17 +104,25 @@ function getWindowsCurrentUserSid(): string | null {
   }
 }
 
-function tightenDirectoryAcl(dirPath: string): void {
+function tightenDirectoryAcl(dirPath: string): boolean {
   if (process.platform !== "win32") {
     try {
       fs.chmodSync(dirPath, 0o700);
+      return true;
     } catch {
-      // Ignore best-effort chmod failures.
+      console.warn(
+        `Warning: failed to chmod 0700 on ${dirPath}. Restrict permissions manually.`,
+      );
+      return false;
     }
-    return;
   }
   const sid = getWindowsCurrentUserSid();
-  if (!sid) return;
+  if (!sid) {
+    console.warn(
+      `Warning: could not determine Windows user SID to tighten ACL on ${dirPath}.`,
+    );
+    return false;
+  }
   try {
     execFileSync(
       "icacls",
@@ -94,14 +139,18 @@ function tightenDirectoryAcl(dirPath: string): void {
         timeout: 5000,
       },
     );
+    return true;
   } catch {
-    // Non-fatal if icacls is restricted.
+    console.warn(
+      `Warning: icacls failed on ${dirPath}. Verify NTFS permissions manually.`,
+    );
+    return false;
   }
 }
 
 function writeRestrictedJson(filePath: string, data: unknown): void {
   const payload = `${JSON.stringify(data, null, 2)}\n`;
-  const tmp = `${filePath}.tmp.${process.pid}`;
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   const fd = fs.openSync(
     tmp,
     fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
@@ -235,6 +284,13 @@ function cmdInit(flags: Record<string, string | boolean>): void {
   ) as ShellKind;
 
   const port = typeof flags.port === "string" ? Number(flags.port) : 8020;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(
+      `Invalid --port "${String(flags.port)}". Expected integer 1..65535.`,
+    );
+    process.exit(1);
+  }
+
   const rootArg = typeof flags.root === "string" ? flags.root : process.cwd();
   const allowedRoots = rootArg
     .split(",")
@@ -243,6 +299,8 @@ function cmdInit(flags: Record<string, string | boolean>): void {
     .map((r) => path.resolve(r));
 
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  // Tighten ACL before writing secret files so there is no exposure window.
+  tightenDirectoryAcl(dataDir);
 
   const settings = createDefaultSettings({
     publicHost,
@@ -259,7 +317,6 @@ function cmdInit(flags: Record<string, string | boolean>): void {
 
   writeRestrictedJson(settingsPath, settings);
   writeRestrictedJson(secretsPath, secrets);
-  tightenDirectoryAcl(dataDir);
 
   printCredentialsBox({
     publicHost: settings.publicHost,
@@ -279,14 +336,19 @@ async function cmdStart(
       ? path.resolve(flags["data-dir"])
       : getDefaultDataDir();
   const cfg = loadRuntimeConfig(dataDir);
-  const running = await startGeminiLocalMcpServer(cfg);
+  const serverRoot = getServerPackageRoot();
+  // Always protect the server's own install directory (dist/cli.js, scripts/*.ps1) against self-overwrite.
+  const running = await startGeminiLocalMcpServer(cfg, [serverRoot]);
 
   console.log(
     `[gemini-local-mcp] listening on http://${running.host}:${running.port} ` +
       `(public: https://${cfg.settings.publicHost}/mcp, profile: ${cfg.settings.profile}, dcr: ${cfg.settings.oauth.allowDcr})`,
   );
 
+  let closing = false;
   const shutdown = async (signal: string) => {
+    if (closing) return;
+    closing = true;
     console.log(`\n[gemini-local-mcp] received ${signal}, shutting down...`);
     await running.close();
     process.exit(0);
@@ -315,6 +377,9 @@ function cmdRotateSecrets(flags: Record<string, string | boolean>): void {
   console.log(
     "All existing tokens revoked and new OAuth credentials generated.",
   );
+  console.log(
+    "Running servers detect the updated files automatically on the next request.",
+  );
   printCredentialsBox({
     publicHost: cfg.settings.publicHost,
     clientId: secrets.clientId,
@@ -336,6 +401,9 @@ function cmdRevokeAll(flags: Record<string, string | boolean>): void {
   console.log(
     `Revoked all issued tokens and authorization codes in ${cfg.storePath}.`,
   );
+  console.log(
+    "Running servers reload store.json automatically on the next request.",
+  );
 }
 
 function cmdDoctor(flags: Record<string, string | boolean>): void {
@@ -343,6 +411,7 @@ function cmdDoctor(flags: Record<string, string | boolean>): void {
     typeof flags["data-dir"] === "string"
       ? path.resolve(flags["data-dir"])
       : getDefaultDataDir();
+  const serverRoot = getServerPackageRoot();
   let ok = true;
   const check = (label: string, pass: boolean, detail: string) => {
     const icon = pass ? "[OK]" : "[FAIL]";
@@ -376,15 +445,15 @@ function cmdDoctor(flags: Record<string, string | boolean>): void {
     for (const root of cfg.settings.allowedRoots) {
       const exists = fs.existsSync(root);
       const overlapsDataDir = isPathInsideDir(cfg.dataDir, root);
-      check(
-        `Allowed Root (${root})`,
-        exists && !overlapsDataDir,
-        exists
-          ? overlapsDataDir
-            ? "WARNING: encloses dataDir"
-            : "exists"
-          : "missing",
-      );
+      const overlapsServerRoot = isPathInsideDir(serverRoot, root);
+      const detail = !exists
+        ? "missing"
+        : overlapsDataDir
+          ? "WARNING: encloses dataDir (blocked at runtime)"
+          : overlapsServerRoot
+            ? "exists (note: server install dir is protected at runtime)"
+            : "exists";
+      check(`Allowed Root (${root})`, exists && !overlapsDataDir, detail);
     }
 
     if (fs.existsSync(cfg.storePath)) {
@@ -429,7 +498,7 @@ Usage:
 }
 
 async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv.slice(2));
+  const { command, flags } = parseCliArgs(process.argv.slice(2));
   switch (command) {
     case "init":
       cmdInit(flags);
@@ -452,4 +521,14 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) ===
+    path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  main().catch((err: unknown) => {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

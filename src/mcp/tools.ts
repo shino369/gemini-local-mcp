@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -10,12 +11,15 @@ import type { AuditLogger } from "../security/auditLogger.js";
 import { buildSanitizedEnv } from "../security/envSanitizer.js";
 import {
   hasSensitivePathComponent,
+  isPathInsideDir,
+  realpathWithNonExistentLeaf,
   toPosixPath,
 } from "../security/pathGuard.js";
 import {
   evaluatePathPermission,
   evaluateShellPermission,
   evaluateTaskPermission,
+  isDeniedByUserRules,
   type PermissionContext,
 } from "../security/permissions.js";
 
@@ -30,6 +34,37 @@ const DEFAULT_SKIP_DIRS = new Set([
   "build",
   ".next",
 ]);
+
+const RG_DENY_IGLOBS = [
+  "!.env",
+  "!.env.*",
+  "!*.pem",
+  "!*.key",
+  "!*.p12",
+  "!*.pfx",
+  "!id_rsa*",
+  "!id_dsa*",
+  "!id_ecdsa*",
+  "!id_ed25519*",
+  "!credentials.json",
+  "!secrets.json",
+  "!store.json",
+  "!owner_code",
+  "!master_bearer",
+  "!cookie_secret",
+  "!npmrc",
+  "!.npmrc",
+  "!.netrc",
+  "!Login Data",
+  "!Local State",
+  "!.git/**",
+  "!.ssh/**",
+  "!.aws/**",
+  "!.gnupg/**",
+  "!.kube/**",
+  "!.gemini-local-mcp/**",
+  "!mcp-auth-proxy/**",
+];
 
 function looksBinary(buf: Buffer): boolean {
   const sample = buf.subarray(0, Math.min(buf.length, 4096));
@@ -46,41 +81,99 @@ function textResult(text: string, isError = false) {
   };
 }
 
+function isDangerousNodeRegex(pattern: string): boolean {
+  // Reject backreferences (\1..\9) and nested quantifiers that trigger V8 catastrophic backtracking.
+  if (/\\[1-9]/.test(pattern)) return true;
+  if (/\([^)]*[+*?][^)]*\)[+*{]/.test(pattern)) return true;
+  if (/([+*?])\1/.test(pattern)) return true;
+  return false;
+}
+
+function isPathBlockedForTraversal(
+  candidatePath: string,
+  permCtx: PermissionContext,
+  tool: "List" | "Grep",
+): boolean {
+  if (hasSensitivePathComponent(candidatePath)) return true;
+  const protectedDirs = [permCtx.dataDir, ...(permCtx.protectedDirs ?? [])];
+  for (const dir of protectedDirs) {
+    if (isPathInsideDir(candidatePath, realpathWithNonExistentLeaf(dir))) {
+      return true;
+    }
+  }
+  if (isDeniedByUserRules(permCtx.settings, tool, candidatePath)) return true;
+  return false;
+}
+
+async function atomicWriteFile(
+  filePath: string,
+  content: string,
+): Promise<void> {
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    await fsp.writeFile(tmp, content, "utf8");
+    const maxAttempts = process.platform === "win32" ? 5 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await fsp.rename(tmp, filePath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (attempt < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+          await new Promise((r) => setTimeout(r, 25 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw err;
+  }
+}
+
 function resolveShellCommand(
   settings: Settings,
   command: string,
+  overrideExecutable?: string,
 ): { file: string; args: string[] } {
   const kind = settings.shell.kind;
   if (kind === "custom") {
     const file =
+      overrideExecutable ??
       settings.shell.executable ??
       (process.platform === "win32" ? "pwsh.exe" : "/bin/bash");
-    const isBashLike = /bash|sh$/i.test(path.basename(file));
+    const isBashLike = /^(?:ba|z|da|k|a)?sh(?:\.exe)?$/i.test(
+      path.basename(file),
+    );
     return {
       file,
+      // Use non-login `-c` so profile scripts do not re-inject stripped API keys.
       args: isBashLike
-        ? ["-lc", command]
+        ? ["-c", command]
         : ["-NoProfile", "-NonInteractive", "-Command", command],
     };
   }
   if (kind === "git-bash") {
     const file =
+      overrideExecutable ??
       settings.shell.executable ??
       (process.platform === "win32"
         ? "C:\\Program Files\\Git\\bin\\bash.exe"
         : "/bin/bash");
-    return { file, args: ["-lc", command] };
+    return { file, args: ["-c", command] };
   }
   if (kind === "powershell") {
-    const file = settings.shell.executable ?? "powershell.exe";
+    const file =
+      overrideExecutable ?? settings.shell.executable ?? "powershell.exe";
     const wrapped = `[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${command}`;
     return {
       file,
       args: ["-NoProfile", "-NonInteractive", "-Command", wrapped],
     };
   }
-  // Default: pwsh (PowerShell 7+) with fallback to powershell.exe on Windows if pwsh is absent.
   const file =
+    overrideExecutable ??
     settings.shell.executable ??
     (process.platform === "win32" ? "pwsh.exe" : "pwsh");
   const wrapped = `[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${command}`;
@@ -92,6 +185,13 @@ function killProcessTree(pid: number): void {
     const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
       windowsHide: true,
       stdio: "ignore",
+    });
+    killer.on("error", () => {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
     });
     killer.unref();
   } else {
@@ -186,12 +286,18 @@ async function runProcessWithLimits(params: {
 
 async function nodeFallbackSearch(params: {
   rootDir: string;
+  permCtx: PermissionContext;
   query: string;
   isRegex: boolean;
   caseSensitive: boolean;
   maxMatches: number;
   maxReadBytes: number;
 }): Promise<string[]> {
+  if (params.isRegex && isDangerousNodeRegex(params.query)) {
+    throw new Error(
+      "Unsafe regex pattern rejected (nested quantifiers or backreferences).",
+    );
+  }
   const matches: string[] = [];
   const matcher = params.isRegex
     ? new RegExp(params.query, params.caseSensitive ? "" : "i")
@@ -212,7 +318,7 @@ async function nodeFallbackSearch(params: {
       if (matches.length >= params.maxMatches) return;
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
-      if (hasSensitivePathComponent(fullPath)) continue;
+      if (isPathBlockedForTraversal(fullPath, params.permCtx, "Grep")) continue;
 
       if (entry.isDirectory()) {
         if (DEFAULT_SKIP_DIRS.has(entry.name)) continue;
@@ -252,8 +358,14 @@ async function nodeFallbackSearch(params: {
 
   const rootStat = await fsp.stat(params.rootDir);
   if (rootStat.isFile()) {
+    // Check size BEFORE reading into memory to prevent single-file OOM.
+    if (rootStat.size > params.maxReadBytes) {
+      throw new Error(
+        `File size (${rootStat.size} bytes) exceeds search limit (${params.maxReadBytes} bytes).`,
+      );
+    }
     const buf = await fsp.readFile(params.rootDir);
-    if (!looksBinary(buf) && buf.length <= params.maxReadBytes) {
+    if (!looksBinary(buf)) {
       const lines = buf.toString("utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
@@ -272,6 +384,33 @@ async function nodeFallbackSearch(params: {
     await walk(params.rootDir, 0);
   }
   return matches;
+}
+
+function filterRgOutputLines(
+  rawLines: string[],
+  targetPath: string,
+  targetIsFile: boolean,
+  permCtx: PermissionContext,
+  maxMatches: number,
+): string[] {
+  const out: string[] = [];
+  for (const line of rawLines) {
+    if (out.length >= maxMatches) break;
+    if (!targetIsFile) {
+      // rg with --with-filename outputs "<path>:<line>:<text>" (Windows drive letter C:\... has a colon at index 1).
+      const m = line.match(/^((?:[a-zA-Z]:)?[^:]+):(\d+):/);
+      if (m?.[1]) {
+        const matchedFile = path.isAbsolute(m[1])
+          ? m[1]
+          : path.resolve(targetPath, m[1]);
+        if (isPathBlockedForTraversal(matchedFile, permCtx, "Grep")) {
+          continue;
+        }
+      }
+    }
+    out.push(line);
+  }
+  return out;
 }
 
 export interface RegisterToolsOptions {
@@ -314,6 +453,11 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
       }
 
       const rootDir = decision.resolvedPath;
+      const rootStat = await fsp.stat(rootDir);
+      if (!rootStat.isDirectory()) {
+        return textResult("Error: Target path is not a directory.", true);
+      }
+
       const results: string[] = [];
       let truncated = false;
 
@@ -333,8 +477,7 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           }
           if (!args.includeHidden && entry.name.startsWith(".")) continue;
           const full = path.join(dir, entry.name);
-          // Never expose sensitive files or protected directories in listings.
-          if (hasSensitivePathComponent(full)) continue;
+          if (isPathBlockedForTraversal(full, permCtx, "List")) continue;
           const rel = toPosixPath(path.relative(rootDir, full));
           if (entry.isDirectory()) {
             results.push(`${rel}/`);
@@ -471,32 +614,23 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
       }
 
       const targetPath = decision.resolvedPath;
+      const targetStat = await fsp.stat(targetPath);
+      const targetIsFile = targetStat.isFile();
       let lines: string[] = [];
 
-      // Try ripgrep first (shell: false), transparently fall back to Node.js if rg is unavailable.
       let usedRg = false;
       try {
         const rgArgs = [
           "--line-number",
           "--no-heading",
+          "--with-filename",
           "--color",
           "never",
           "--max-count",
           String(settings.limits.maxSearchMatches),
           ...(args.isRegex ? [] : ["--fixed-strings"]),
           ...(args.caseSensitive ? [] : ["--ignore-case"]),
-          "--glob",
-          "!.env",
-          "--glob",
-          "!.env.*",
-          "--glob",
-          "!*.pem",
-          "--glob",
-          "!*.key",
-          "--glob",
-          "!.ssh/**",
-          "--glob",
-          "!.aws/**",
+          ...RG_DENY_IGLOBS.flatMap((g) => ["--iglob", g]),
           "--",
           args.query,
           targetPath,
@@ -508,17 +642,27 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           env: buildSanitizedEnv(),
           windowsHide: true,
         });
-        lines = stdout
-          .split(/\r?\n/)
-          .filter((l) => l.length > 0)
-          .slice(0, settings.limits.maxSearchMatches);
+        const rawLines = stdout.split(/\r?\n/).filter((l) => l.length > 0);
+        lines = filterRgOutputLines(
+          rawLines,
+          targetPath,
+          targetIsFile,
+          permCtx,
+          settings.limits.maxSearchMatches,
+        );
         usedRg = true;
       } catch (err) {
-        const e = err as { code?: number | string };
+        const e = err as { code?: number | string; message?: string };
         if (e.code === 1) {
-          // rg exit code 1 = no matches found
           lines = [];
           usedRg = true;
+        } else if (e.code !== "ENOENT") {
+          // Only fall back to Node when rg is NOT installed (ENOENT).
+          // Do NOT fall back on rg exit code 2 (invalid regex/backref) or timeout!
+          return textResult(
+            `Search error: ${e.message ?? "ripgrep failed"}`,
+            true,
+          );
         }
       }
 
@@ -526,6 +670,7 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
         try {
           lines = await nodeFallbackSearch({
             rootDir: targetPath,
+            permCtx,
             query: args.query,
             isRegex: args.isRegex,
             caseSensitive: args.caseSensitive,
@@ -587,6 +732,9 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
 
       const filePath = decision.resolvedPath;
       const stat = await fsp.stat(filePath);
+      if (!stat.isFile()) {
+        return textResult("Error: Target path is not a regular file.", true);
+      }
       if (stat.size > settings.limits.maxWriteBytes) {
         return textResult(
           `Error: File exceeds maxWriteBytes (${settings.limits.maxWriteBytes}).`,
@@ -594,7 +742,15 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
         );
       }
 
-      const raw = await fsp.readFile(filePath, "utf8");
+      const rawBuf = await fsp.readFile(filePath);
+      if (looksBinary(rawBuf)) {
+        return textResult(
+          "Error: Binary files cannot be edited with edit_file.",
+          true,
+        );
+      }
+      const raw = rawBuf.toString("utf8");
+
       const occurrences = raw.split(args.oldString).length - 1;
       if (occurrences === 0) {
         return textResult("Error: oldString not found in file.", true);
@@ -606,9 +762,10 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
         );
       }
 
+      // Use callback replacer so `$&`, `$$`, `$'` in newString are inserted literally.
       const updated = args.replaceAll
         ? raw.split(args.oldString).join(args.newString)
-        : raw.replace(args.oldString, args.newString);
+        : raw.replace(args.oldString, () => args.newString);
       if (Buffer.byteLength(updated, "utf8") > settings.limits.maxWriteBytes) {
         return textResult(
           `Error: Resulting file exceeds maxWriteBytes (${settings.limits.maxWriteBytes}).`,
@@ -616,9 +773,7 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
         );
       }
 
-      const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-      await fsp.writeFile(tmp, updated, "utf8");
-      await fsp.rename(tmp, filePath);
+      await atomicWriteFile(filePath, updated);
 
       audit.log({
         category: "tool",
@@ -677,9 +832,7 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
       if (args.createDirs) {
         await fsp.mkdir(path.dirname(filePath), { recursive: true });
       }
-      const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-      await fsp.writeFile(tmp, args.content, "utf8");
-      await fsp.rename(tmp, filePath);
+      await atomicWriteFile(filePath, args.content);
 
       audit.log({
         category: "tool",
@@ -753,14 +906,30 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           );
         }
 
-        const result = await runProcessWithLimits({
-          file: spec.command,
-          args: spec.args,
-          cwd: cwdCheck.resolvedPath,
-          timeoutMs: spec.timeoutMs,
-          maxOutputBytes: settings.shell.maxOutputBytes,
-          env: buildSanitizedEnv(),
-        });
+        let result;
+        try {
+          result = await runProcessWithLimits({
+            file: spec.command,
+            args: spec.args,
+            cwd: cwdCheck.resolvedPath,
+            timeoutMs: spec.timeoutMs,
+            maxOutputBytes: settings.shell.maxOutputBytes,
+            env: buildSanitizedEnv(),
+          });
+        } catch (err) {
+          audit.log({
+            category: "tool",
+            action: "run_task",
+            decision: "error",
+            reason: (err as Error).message,
+            clientId,
+            details: { taskName: args.taskName },
+          });
+          return textResult(
+            `Task launch error (${spec.command}): ${(err as Error).message}`,
+            true,
+          );
+        }
 
         audit.log({
           category: "tool",
@@ -819,35 +988,70 @@ export function registerMcpTools(opts: RegisterToolsOptions): void {
           return textResult(`Permission denied: ${decision.reason}`, true);
         }
 
-        const { file, args: shellArgs } = resolveShellCommand(
-          settings,
-          args.command,
-        );
+        const primary = resolveShellCommand(settings, args.command);
+        const execOpts = {
+          cwd: decision.resolvedPath,
+          timeoutMs: Math.min(
+            args.timeoutMs ?? settings.shell.timeoutMs,
+            settings.shell.timeoutMs,
+          ),
+          maxOutputBytes: settings.shell.maxOutputBytes,
+          env: buildSanitizedEnv(),
+        };
+
         let result;
         try {
           result = await runProcessWithLimits({
-            file,
-            args: shellArgs,
-            cwd: decision.resolvedPath,
-            timeoutMs: Math.min(
-              args.timeoutMs ?? settings.shell.timeoutMs,
-              settings.shell.timeoutMs,
-            ),
-            maxOutputBytes: settings.shell.maxOutputBytes,
-            env: buildSanitizedEnv(),
+            file: primary.file,
+            args: primary.args,
+            ...execOpts,
           });
         } catch (err) {
-          audit.log({
-            category: "tool",
-            action: "run_shell",
-            decision: "error",
-            reason: (err as Error).message,
-            clientId,
-          });
-          return textResult(
-            `Shell launch error (${file}): ${(err as Error).message}`,
-            true,
-          );
+          const e = err as NodeJS.ErrnoException;
+          // Auto-fallback from pwsh.exe -> powershell.exe on stock Windows installs without PS 7.
+          if (
+            e.code === "ENOENT" &&
+            process.platform === "win32" &&
+            settings.shell.kind === "pwsh" &&
+            !settings.shell.executable
+          ) {
+            const fallback = resolveShellCommand(
+              settings,
+              args.command,
+              "powershell.exe",
+            );
+            try {
+              result = await runProcessWithLimits({
+                file: fallback.file,
+                args: fallback.args,
+                ...execOpts,
+              });
+            } catch (fbErr) {
+              audit.log({
+                category: "tool",
+                action: "run_shell",
+                decision: "error",
+                reason: (fbErr as Error).message,
+                clientId,
+              });
+              return textResult(
+                `Shell launch error (${fallback.file}): ${(fbErr as Error).message}`,
+                true,
+              );
+            }
+          } else {
+            audit.log({
+              category: "tool",
+              action: "run_shell",
+              decision: "error",
+              reason: e.message,
+              clientId,
+            });
+            return textResult(
+              `Shell launch error (${primary.file}): ${e.message}`,
+              true,
+            );
+          }
         }
 
         audit.log({

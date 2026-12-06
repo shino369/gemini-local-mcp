@@ -4,7 +4,8 @@ import path from "node:path";
 const SENSITIVE_KEY_RE =
   /(secret|token|password|owner_code|ownerCode|authorization|cookie|verifier|api_?key|credential)/i;
 const SENSITIVE_VALUE_RE =
-  /(bearer\s+\S+|mcp_(?:at|rt|code|cli)_[A-Za-z0-9_-]+)/gi;
+  /(?:(?:bearer|basic)\s+\S+|(?:mcp_(?:at|rt|code|sec)|sec|own|ck)_[A-Za-z0-9_-]{8,})/gi;
+const MAX_AUDIT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB rotation threshold
 
 export function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 6) return "[MAX_DEPTH]";
@@ -53,19 +54,32 @@ export class AuditLogger {
     }
   }
 
+  private rotateIfOversized(): void {
+    if (!this.logPath) return;
+    try {
+      const stat = fs.statSync(this.logPath);
+      if (stat.size >= MAX_AUDIT_FILE_BYTES) {
+        fs.renameSync(this.logPath, `${this.logPath}.1`);
+      }
+    } catch {
+      // File may not exist yet or rotate failed transiently.
+    }
+  }
+
   log(event: AuditEvent): void {
     const entry = {
       ts: new Date().toISOString(),
       category: event.category,
       action: event.action,
       ...(event.decision ? { decision: event.decision } : {}),
-      ...(event.reason ? { reason: event.reason } : {}),
+      ...(event.reason ? { reason: redactValue(event.reason) } : {}),
       ...(event.clientId ? { clientId: event.clientId } : {}),
       ...(event.details ? { details: redactValue(event.details) } : {}),
     };
     const line = `${JSON.stringify(entry)}\n`;
     if (this.logPath) {
       try {
+        this.rotateIfOversized();
         fs.appendFileSync(this.logPath, line, {
           encoding: "utf8",
           mode: 0o600,

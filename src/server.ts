@@ -32,6 +32,7 @@ export function createGeminiLocalMcpServer(
   const oauth = new OAuthGateway({
     settings: cfg.settings,
     secrets: cfg.secrets,
+    secretsPath: cfg.secretsPath,
     store,
     audit,
   });
@@ -56,7 +57,6 @@ export function createGeminiLocalMcpServer(
         typeof addr === "object" &&
         addr.port !== cfg.settings.listenPort
       ) {
-        // Support ephemeral port 0 in tests while keeping strict Host/Origin enforcement.
         guardCfg = buildHttpGuardConfig({
           publicHost: cfg.settings.publicHost,
           listenHost: cfg.settings.listenHost,
@@ -94,13 +94,24 @@ export function createGeminiLocalMcpServer(
           );
           res.setHeader(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, Accept, Mcp-Session-Id",
+            "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+          );
+          res.setHeader(
+            "Access-Control-Expose-Headers",
+            "WWW-Authenticate, Mcp-Session-Id",
           );
         }
         res.setHeader("Content-Length", "0");
         res.writeHead(204);
         res.end();
         return;
+      }
+
+      if (req.headers.origin) {
+        res.setHeader(
+          "Access-Control-Expose-Headers",
+          "WWW-Authenticate, Mcp-Session-Id",
+        );
       }
 
       // 1. OAuth 2.1 & health endpoints
@@ -120,11 +131,16 @@ export function createGeminiLocalMcpServer(
           oauth.sendUnauthorizedMcp(res);
           return;
         }
-        await handleAuthenticatedMcpRequest(req, res, auth.clientId, {
-          settings: cfg.settings,
-          permCtx,
-          audit,
-        });
+        await handleAuthenticatedMcpRequest(
+          req,
+          res,
+          { clientId: auth.clientId, scopes: auth.scopes },
+          {
+            settings: cfg.settings,
+            permCtx,
+            audit,
+          },
+        );
         return;
       }
 
@@ -193,7 +209,16 @@ export async function startGeminiLocalMcpServer(
     store,
     close: () =>
       new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeIdleConnections();
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections();
+        }, 1500);
+        forceTimer.unref();
+        server.close((err) => {
+          clearTimeout(forceTimer);
+          if (err) reject(err);
+          else resolve();
+        });
       }),
   };
 }

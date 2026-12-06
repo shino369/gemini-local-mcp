@@ -1,5 +1,6 @@
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { SecretsConfig, Settings } from "../config.js";
+import { SecretsSchema, type SecretsConfig, type Settings } from "../config.js";
 import type { AuditLogger } from "../security/auditLogger.js";
 import {
   PayloadTooLargeError,
@@ -21,7 +22,9 @@ import {
 import type { OAuthTokenStore } from "./store.js";
 
 const OWNER_COOKIE_NAME = "mcp_owner";
-const SCOPES = ["mcp:read", "mcp:write"];
+const SCOPES = ["mcp:read", "mcp:write"] as const;
+const ALLOWED_SCOPE_SET = new Set<string>(SCOPES);
+const MAX_DCR_REDIRECT_URIS = 10;
 
 function escapeHtml(value: string): string {
   return value
@@ -46,11 +49,36 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
+function decodeFormBasicComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, "%20"));
+  } catch {
+    return raw;
+  }
+}
+
+export function normalizeScopes(
+  rawScope: string | null | undefined,
+): string[] | null {
+  const trimmed = (rawScope ?? "").trim();
+  if (!trimmed) return [...SCOPES];
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  for (const s of parts) {
+    if (!ALLOWED_SCOPE_SET.has(s)) return null;
+  }
+  return [...new Set(parts)];
+}
+
 export function isWellFormedRedirectUri(
   uri: string,
   allowLoopbackHttp = false,
 ): boolean {
   if (!uri || /[\s\\#\0\x00-\x1f\x7f]/.test(uri)) return false;
+  // Reject percent-encoded dot segments or slashes (%2e, %2f, %5c) that bypass prefix checks.
+  if (/%2e|%2f|%5c/i.test(uri)) return false;
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(uri.replace(/^https?:\/\/[^/]+/i, "")))
+    return false;
+
   let u: URL;
   try {
     u = new URL(uri);
@@ -93,7 +121,10 @@ function matchRedirectPattern(uri: string, pattern: string): boolean {
 
 export function isAllowedRedirectUri(uri: string, settings: Settings): boolean {
   const allowLoopbackHttp = settings.oauth.exactRedirectUris.some(
-    (e) => e.startsWith("http://127.0.0.1") || e.startsWith("http://localhost"),
+    (e) =>
+      e.startsWith("http://127.0.0.1") ||
+      e.startsWith("http://localhost") ||
+      e.startsWith("http://[::1]"),
   );
   if (!isWellFormedRedirectUri(uri, allowLoopbackHttp)) {
     return false;
@@ -116,22 +147,37 @@ export function extractBearerToken(req: IncomingMessage): string | null {
 
 export class OAuthGateway {
   private readonly settings: Settings;
-  private readonly secrets: SecretsConfig;
+  private secrets: SecretsConfig;
+  private readonly secretsPath?: string;
+  private secretsMtimeMs = -1;
+  private secretsSize = -1;
   private readonly store: OAuthTokenStore;
   private readonly audit: AuditLogger;
   private readonly authFailLimiter: SlidingWindowRateLimiter;
   private readonly dcrLimiter: SlidingWindowRateLimiter;
+  private readonly tokenLimiter: SlidingWindowRateLimiter;
   private readonly publicBase: string;
   private readonly resourceUrl: string;
 
   constructor(params: {
     settings: Settings;
     secrets: SecretsConfig;
+    secretsPath?: string;
     store: OAuthTokenStore;
     audit: AuditLogger;
   }) {
     this.settings = params.settings;
     this.secrets = params.secrets;
+    this.secretsPath = params.secretsPath;
+    if (this.secretsPath) {
+      try {
+        const st = fs.statSync(this.secretsPath);
+        this.secretsMtimeMs = st.mtimeMs;
+        this.secretsSize = st.size;
+      } catch {
+        // Non-fatal in memory-only test fixtures.
+      }
+    }
     this.store = params.store;
     this.audit = params.audit;
     this.publicBase = `https://${this.settings.publicHost}`;
@@ -144,6 +190,39 @@ export class OAuthGateway {
       this.settings.oauth.dcrWindowSec,
       this.settings.oauth.dcrMaxPerWindow,
     );
+    this.tokenLimiter = new SlidingWindowRateLimiter(60, 60);
+  }
+
+  /**
+   * Reload secrets.json if updated on disk (e.g. CLI `rotate-secrets`) so new credentials
+   * take effect immediately without requiring manual restart.
+   */
+  private getSecrets(): SecretsConfig {
+    if (this.secretsPath) {
+      try {
+        const st = fs.statSync(this.secretsPath);
+        if (
+          st.mtimeMs !== this.secretsMtimeMs ||
+          st.size !== this.secretsSize
+        ) {
+          const parsed = SecretsSchema.parse(
+            JSON.parse(fs.readFileSync(this.secretsPath, "utf8")) as unknown,
+          );
+          this.secrets = parsed;
+          this.secretsMtimeMs = st.mtimeMs;
+          this.secretsSize = st.size;
+        }
+      } catch {
+        // Keep last valid secrets if file is mid-replace.
+      }
+    }
+    return this.secrets;
+  }
+
+  private isValidResourceParam(resource: string): boolean {
+    if (!resource) return true;
+    const norm = resource.replace(/\/+$/, "");
+    return norm === this.resourceUrl || norm === this.publicBase;
   }
 
   getResourceMetadataUrl(): string {
@@ -156,12 +235,13 @@ export class OAuthGateway {
 
   authenticateMcpRequest(
     req: IncomingMessage,
-  ): { ok: true; clientId: string } | { ok: false } {
+  ): { ok: true; clientId: string; scopes: string[] } | { ok: false } {
     const token = extractBearerToken(req);
     if (!token) return { ok: false };
     const rec = this.store.verifyAccessToken(token);
     if (!rec) return { ok: false };
-    return { ok: true, clientId: rec.clientId };
+    const scopes = normalizeScopes(rec.scope) ?? [...SCOPES];
+    return { ok: true, clientId: rec.clientId, scopes };
   }
 
   sendUnauthorizedMcp(res: ServerResponse): void {
@@ -204,7 +284,11 @@ export class OAuthGateway {
       return true;
     }
 
-    if (pathname === "/.well-known/oauth-protected-resource") {
+    // Serve RFC 9728 metadata at both root well-known and §3.1 path-inserted /mcp path.
+    if (
+      pathname === "/.well-known/oauth-protected-resource" ||
+      pathname === "/.well-known/oauth-protected-resource/mcp"
+    ) {
       if (method !== "GET") {
         sendJson(res, 405, { error: "method_not_allowed" });
         return true;
@@ -212,7 +296,7 @@ export class OAuthGateway {
       sendJson(res, 200, {
         resource: this.resourceUrl,
         authorization_servers: [this.publicBase],
-        scopes_supported: SCOPES,
+        scopes_supported: [...SCOPES],
         bearer_methods_supported: ["header"],
       });
       return true;
@@ -236,7 +320,7 @@ export class OAuthGateway {
           "client_secret_basic",
           "client_secret_post",
         ],
-        scopes_supported: SCOPES,
+        scopes_supported: [...SCOPES],
       };
       if (this.settings.oauth.allowDcr) {
         metadata.registration_endpoint = `${this.publicBase}/oauth/register`;
@@ -298,23 +382,23 @@ export class OAuthGateway {
     name: string;
     redirectUris?: string[];
   } | null {
-    if (timingSafeEqualStr(clientId, this.secrets.clientId)) {
+    const secrets = this.getSecrets();
+    if (timingSafeEqualStr(clientId, secrets.clientId)) {
       return {
         kind: "static",
-        clientId: this.secrets.clientId,
+        clientId: secrets.clientId,
         name: "Pre-registered Gemini Client",
       };
     }
-    if (this.settings.oauth.allowDcr) {
-      const dyn = this.store.getDynamicClient(clientId);
-      if (dyn) {
-        return {
-          kind: "dynamic",
-          clientId: dyn.clientId,
-          name: dyn.clientName || "Dynamic Client",
-          redirectUris: dyn.redirectUris,
-        };
-      }
+    // Honor already-paired dynamic clients even after allowDcr is switched back to false.
+    const dyn = this.store.getDynamicClient(clientId);
+    if (dyn) {
+      return {
+        kind: "dynamic",
+        clientId: dyn.clientId,
+        name: dyn.clientName || "Dynamic Client",
+        redirectUris: dyn.redirectUris,
+      };
     }
     return null;
   }
@@ -325,44 +409,43 @@ export class OAuthGateway {
   ): {
     ok: boolean;
     clientId: string;
+    usedBasic: boolean;
   } {
     let clientId = params.get("client_id") ?? "";
     let clientSecret = params.get("client_secret") ?? "";
+    let usedBasic = false;
 
     const auth = req.headers.authorization;
     if (auth && auth.toLowerCase().startsWith("basic ")) {
+      usedBasic = true;
       try {
         const decoded = Buffer.from(auth.slice(6).trim(), "base64").toString(
           "utf8",
         );
         const colon = decoded.indexOf(":");
-        if (colon < 0) return { ok: false, clientId: "" };
-        clientId = decodeURIComponent(decoded.slice(0, colon));
-        clientSecret = decodeURIComponent(decoded.slice(colon + 1));
+        if (colon < 0) return { ok: false, clientId: "", usedBasic };
+        clientId = decodeFormBasicComponent(decoded.slice(0, colon));
+        clientSecret = decodeFormBasicComponent(decoded.slice(colon + 1));
       } catch {
-        return { ok: false, clientId: "" };
+        return { ok: false, clientId: "", usedBasic };
       }
     }
 
     if (!clientId || !clientSecret) {
-      return { ok: false, clientId };
+      return { ok: false, clientId, usedBasic };
     }
 
-    if (timingSafeEqualStr(clientId, this.secrets.clientId)) {
+    const secrets = this.getSecrets();
+    if (timingSafeEqualStr(clientId, secrets.clientId)) {
       const valid = timingSafeEqualStr(
         sha256Hex(clientSecret),
-        this.secrets.clientSecretHash,
+        secrets.clientSecretHash,
       );
-      return { ok: valid, clientId: this.secrets.clientId };
+      return { ok: valid, clientId: secrets.clientId, usedBasic };
     }
-    if (this.settings.oauth.allowDcr) {
-      const valid = this.store.verifyDynamicClientSecret(
-        clientId,
-        clientSecret,
-      );
-      return { ok: valid, clientId };
-    }
-    return { ok: false, clientId };
+    // Honor already-paired dynamic clients even after allowDcr is disabled post-pairing.
+    const valid = this.store.verifyDynamicClientSecret(clientId, clientSecret);
+    return { ok: valid, clientId, usedBasic };
   }
 
   private isTrustedOneClickRedirect(uri: string): boolean {
@@ -410,7 +493,12 @@ export class OAuthGateway {
       raw = await readBodyLimited(req, this.settings.limits.maxBodyBytes);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: "payload_too_large" });
+        sendJson(
+          res,
+          413,
+          { error: "payload_too_large" },
+          { Connection: "close" },
+        );
         return;
       }
       sendJson(res, 400, { error: "invalid_request" });
@@ -429,7 +517,11 @@ export class OAuthGateway {
     }
 
     const redirectUris = body.redirect_uris;
-    if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
+    if (
+      !Array.isArray(redirectUris) ||
+      redirectUris.length === 0 ||
+      redirectUris.length > MAX_DCR_REDIRECT_URIS
+    ) {
       sendJson(res, 400, { error: "invalid_redirect_uri" });
       return;
     }
@@ -446,6 +538,11 @@ export class OAuthGateway {
         return;
       }
     }
+
+    const requestedAuthMethod =
+      body.token_endpoint_auth_method === "client_secret_basic"
+        ? "client_secret_basic"
+        : "client_secret_post";
 
     const created = this.store.registerDynamicClient({
       redirectUris: redirectUris as string[],
@@ -470,7 +567,7 @@ export class OAuthGateway {
       client_id: created.clientId,
       client_secret: created.clientSecret,
       redirect_uris: redirectUris,
-      token_endpoint_auth_method: "client_secret_post",
+      token_endpoint_auth_method: requestedAuthMethod,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       scope: SCOPES.join(" "),
@@ -487,7 +584,7 @@ export class OAuthGateway {
     const clientId = q.get("client_id") ?? "";
     const redirectUri = q.get("redirect_uri") ?? "";
     const state = q.get("state") ?? "";
-    const scope = q.get("scope") ?? SCOPES.join(" ");
+    const normalizedScopes = normalizeScopes(q.get("scope"));
     const codeChallenge = q.get("code_challenge") ?? "";
     const codeChallengeMethod = q.get("code_challenge_method") ?? "";
     const resource = q.get("resource") ?? "";
@@ -497,6 +594,17 @@ export class OAuthGateway {
         error: "invalid_request",
         error_description:
           "response_type=code, client_id, redirect_uri, and state are required.",
+      });
+      return;
+    }
+    if (!normalizedScopes) {
+      sendJson(res, 400, { error: "invalid_scope" });
+      return;
+    }
+    if (!this.isValidResourceParam(resource)) {
+      sendJson(res, 400, {
+        error: "invalid_target",
+        error_description: "Invalid resource indicator.",
       });
       return;
     }
@@ -539,15 +647,17 @@ export class OAuthGateway {
       return;
     }
 
+    const secrets = this.getSecrets();
+    const scope = normalizedScopes.join(" ");
     const cookies = parseCookies(req);
     const validCookie = verifyOwnerCookieValue(
       cookies[OWNER_COOKIE_NAME],
-      this.secrets.cookieSecret,
+      secrets.cookieSecret,
     );
     const trusted = this.isTrustedOneClickRedirect(redirectUri);
     const redirectHost = new URL(redirectUri).hostname;
     const csrf = createCsrfToken(
-      this.secrets.cookieSecret,
+      secrets.cookieSecret,
       validCookie,
       clientId,
       redirectUri,
@@ -567,7 +677,7 @@ export class OAuthGateway {
 <body style="font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;line-height:1.5">
 <h2>Approve Gemini Local MCP Access</h2>
 <p>Client: <b>${escapeHtml(client.name)}</b> (<code>${escapeHtml(client.clientId)}</code>)</p>
-<p>Profile: <code>${escapeHtml(this.settings.profile)}</code></p>
+<p>Profile: <code>${escapeHtml(this.settings.profile)}</code> · Scope: <code>${escapeHtml(scope)}</code></p>
 <p style="word-break:break-all">Redirect host: <b>${escapeHtml(redirectHost)}</b><br><small><code>${escapeHtml(redirectUri)}</code></small></p>
 ${warningBanner}
 <form method="post" action="/oauth/authorize">
@@ -606,7 +716,12 @@ ${authSection}
       raw = await readBodyLimited(req, this.settings.limits.maxBodyBytes);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: "payload_too_large" });
+        sendJson(
+          res,
+          413,
+          { error: "payload_too_large" },
+          { Connection: "close" },
+        );
         return;
       }
       sendJson(res, 400, { error: "invalid_request" });
@@ -617,7 +732,7 @@ ${authSection}
     const clientId = form.get("client_id") ?? "";
     const redirectUri = form.get("redirect_uri") ?? "";
     const state = form.get("state") ?? "";
-    const scope = form.get("scope") ?? SCOPES.join(" ");
+    const normalizedScopes = normalizeScopes(form.get("scope"));
     const codeChallenge = form.get("code_challenge") ?? "";
     const codeChallengeMethod = form.get("code_challenge_method") ?? "";
     const resource = form.get("resource") ?? "";
@@ -628,6 +743,14 @@ ${authSection}
       sendJson(res, 400, { error: "invalid_request" });
       return;
     }
+    if (!normalizedScopes) {
+      sendJson(res, 400, { error: "invalid_scope" });
+      return;
+    }
+    if (!this.isValidResourceParam(resource)) {
+      sendJson(res, 400, { error: "invalid_target" });
+      return;
+    }
 
     const client = this.lookupClient(clientId);
     if (!client || !this.isRedirectValidForClient(client, redirectUri)) {
@@ -635,16 +758,17 @@ ${authSection}
       return;
     }
 
+    const secrets = this.getSecrets();
     const cookies = parseCookies(req);
     const validCookie = verifyOwnerCookieValue(
       cookies[OWNER_COOKIE_NAME],
-      this.secrets.cookieSecret,
+      secrets.cookieSecret,
     );
 
     if (
       !verifyCsrfToken(
         csrfToken,
-        this.secrets.cookieSecret,
+        secrets.cookieSecret,
         validCookie,
         clientId,
         redirectUri,
@@ -684,7 +808,7 @@ ${authSection}
 
       const codeValid =
         ownerCode.length > 0 &&
-        timingSafeEqualStr(sha256Hex(ownerCode), this.secrets.ownerCodeHash);
+        timingSafeEqualStr(sha256Hex(ownerCode), secrets.ownerCodeHash);
       if (!codeValid) {
         this.authFailLimiter.record();
         this.audit.log({
@@ -722,7 +846,7 @@ ${authSection}
         redirectUri,
         codeChallenge: codeChallenge || null,
         codeChallengeMethod: codeChallenge ? "S256" : null,
-        scope,
+        scope: normalizedScopes.join(" "),
         resource,
       },
       this.settings.oauth.authCodeTtlSec,
@@ -745,11 +869,13 @@ ${authSection}
     dest.searchParams.set("iss", this.publicBase);
 
     const reqHost = (req.headers.host ?? "").toLowerCase();
+    const pubHostLower = this.settings.publicHost.toLowerCase();
     const isSecure =
-      reqHost === this.settings.publicHost.toLowerCase() ||
+      reqHost === pubHostLower ||
+      reqHost === `${pubHostLower}:443` ||
       req.headers["x-forwarded-proto"] === "https";
     const cookieVal = createOwnerCookieValue(
-      this.secrets.cookieSecret,
+      secrets.cookieSecret,
       this.settings.oauth.ownerCookieTtlSec,
     );
     const cookieAttrs = [
@@ -798,12 +924,29 @@ ${authSection}
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    const rate = this.tokenLimiter.isLimited();
+    if (rate.limited) {
+      sendJson(
+        res,
+        429,
+        { error: "too_many_requests" },
+        { "Retry-After": String(rate.retryAfterSec) },
+      );
+      return;
+    }
+    this.tokenLimiter.record();
+
     let params: URLSearchParams | null;
     try {
       params = await this.readFormOrJsonParams(req);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: "payload_too_large" });
+        sendJson(
+          res,
+          413,
+          { error: "payload_too_large" },
+          { Connection: "close" },
+        );
         return;
       }
       sendJson(res, 400, { error: "invalid_request" });
@@ -824,7 +967,20 @@ ${authSection}
         reason: "invalid_client",
         clientId: auth.clientId || undefined,
       });
-      sendJson(res, 401, { error: "invalid_client" });
+      sendJson(
+        res,
+        401,
+        { error: "invalid_client" },
+        auth.usedBasic
+          ? { "WWW-Authenticate": 'Basic realm="gemini-local-mcp"' }
+          : undefined,
+      );
+      return;
+    }
+
+    const resource = params.get("resource") ?? "";
+    if (!this.isValidResourceParam(resource)) {
+      sendJson(res, 400, { error: "invalid_target" });
       return;
     }
 
@@ -843,6 +999,10 @@ ${authSection}
         return;
       }
       if (rec.clientId !== auth.clientId || rec.redirectUri !== redirectUri) {
+        sendJson(res, 400, { error: "invalid_grant" });
+        return;
+      }
+      if (rec.resource && resource && rec.resource !== resource) {
         sendJson(res, 400, { error: "invalid_grant" });
         return;
       }
@@ -937,12 +1097,29 @@ ${authSection}
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    const rate = this.tokenLimiter.isLimited();
+    if (rate.limited) {
+      sendJson(
+        res,
+        429,
+        { error: "too_many_requests" },
+        { "Retry-After": String(rate.retryAfterSec) },
+      );
+      return;
+    }
+    this.tokenLimiter.record();
+
     let params: URLSearchParams | null;
     try {
       params = await this.readFormOrJsonParams(req);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: "payload_too_large" });
+        sendJson(
+          res,
+          413,
+          { error: "payload_too_large" },
+          { Connection: "close" },
+        );
         return;
       }
       sendJson(res, 400, { error: "invalid_request" });
@@ -955,13 +1132,20 @@ ${authSection}
 
     const auth = this.authenticateClient(req, params);
     if (!auth.ok) {
-      sendJson(res, 401, { error: "invalid_client" });
+      sendJson(
+        res,
+        401,
+        { error: "invalid_client" },
+        auth.usedBasic
+          ? { "WWW-Authenticate": 'Basic realm="gemini-local-mcp"' }
+          : undefined,
+      );
       return;
     }
 
     const token = params.get("token") ?? "";
     if (token) {
-      this.store.revokeToken(token);
+      this.store.revokeToken(token, auth.clientId);
       this.audit.log({
         category: "oauth",
         action: "revoke",

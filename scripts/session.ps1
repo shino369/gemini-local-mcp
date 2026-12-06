@@ -5,7 +5,7 @@
 #>
 param(
     [string]$DataDir = "",
-    [int]$Port = 8020,
+    [int]$Port = 0,
     [switch]$NoFunnel
 )
 
@@ -24,12 +24,26 @@ if (-not (Test-Path $DistCli)) {
     }
 }
 
+# Read configured listenPort from settings.json unless explicitly overridden via -Port.
+$EffectiveDataDir = if ($DataDir) { $DataDir } elseif ($env:GEMINI_MCP_DATA_DIR) { $env:GEMINI_MCP_DATA_DIR } else { Join-Path $HOME ".gemini-local-mcp" }
+$SettingsFile = Join-Path $EffectiveDataDir "settings.json"
+if ($Port -le 0) {
+    if (Test-Path $SettingsFile) {
+        $parsedSettings = Get-Content -Path $SettingsFile -Raw | ConvertFrom-Json
+        if ($parsedSettings.listenPort) {
+            $Port = [int]$parsedSettings.listenPort
+        }
+    }
+    if ($Port -le 0) { $Port = 8020 }
+}
+
 $nodeBin = (Get-Command node -CommandType Application -ErrorAction Stop).Source
 $cliArgs = @($DistCli, "start")
 if ($DataDir) {
     $cliArgs += @("--data-dir", $DataDir)
 }
 
+$ts = $null
 $funnelStarted = $false
 try {
     if (-not $NoFunnel) {
@@ -43,14 +57,14 @@ try {
 
     & $nodeBin @cliArgs
 } finally {
-    if ($funnelStarted) {
+    if ($funnelStarted -and $ts) {
         Write-Host ""
         Write-Host "[session] Closing Tailscale Funnel (https=443 off)..."
-        try {
-            tailscale funnel --https=443 off | Out-Null
+        & $ts.Source funnel --https=443 off | Out-Null
+        if ($LASTEXITCODE -eq 0) {
             Write-Host "[session] Tailscale Funnel closed cleanly."
-        } catch {
-            Write-Warning "Could not turn off Tailscale Funnel automatically. Run: tailscale funnel --https=443 off"
+        } else {
+            Write-Warning "tailscale funnel --https=443 off exited with code $LASTEXITCODE. Close it manually!"
         }
     }
 }
