@@ -516,8 +516,8 @@ export async function runRipgrepSearch(params: {
         finish(() => resolve(lines));
         return;
       }
-      if (code === 1) {
-        finish(() => resolve([]));
+      if (code === 1 || (code === 2 && lines.length > 0)) {
+        finish(() => resolve(lines));
         return;
       }
       finish(() =>

@@ -32,6 +32,13 @@ interface TestFixture {
   cfg: LoadedRuntimeConfig;
 }
 
+const DIST_CLI = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "dist",
+  "cli.js",
+);
+
 const activeFixtures: TestFixture[] = [];
 
 async function setupFixture(opts?: {
@@ -638,6 +645,64 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
     expect(checkChild2Rt.status).toBe(400);
   });
 
+  it("revokes token family if parent is replayed inside grace after child was already rotated", async () => {
+    const f = await setupFixture({ refreshRotationGraceSec: 30 });
+    const flow = await completeFullOAuthFlow(f);
+
+    const refresh = (rt: string) =>
+      rawRequest({
+        port: f.running.port,
+        method: "POST",
+        path: "/oauth/token",
+        headers: {
+          Host: f.publicHost,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: f.clientId,
+          client_secret: f.clientSecret,
+          refresh_token: rt,
+        }).toString(),
+      });
+
+    // Real client rotates RT0 -> RT1, then RT1 -> RT3 within the 30s grace window.
+    const r1 = await refresh(flow.refreshToken);
+    expect(r1.status).toBe(200);
+    const child1 = JSON.parse(r1.body) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    const r3 = await refresh(child1.refresh_token);
+    expect(r3.status).toBe(200);
+    const child3 = JSON.parse(r3.body) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    // Attacker replays RT0 within grace: because RT1 was already rotated, this must
+    // fail with 400 and revoke the entire family (including child3).
+    const replayParent = await refresh(flow.refreshToken);
+    expect(replayParent.status).toBe(400);
+
+    const checkChild3At = await rawRequest({
+      port: f.running.port,
+      method: "POST",
+      path: "/mcp",
+      headers: {
+        Host: f.publicHost,
+        Authorization: `Bearer ${child3.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(checkChild3At.status).toBe(401);
+
+    const checkChild3Rt = await refresh(child3.refresh_token);
+    expect(checkChild3Rt.status).toBe(400);
+  });
+
   it("T-08 & T-09: enforces Host/Origin guard, payload limit (413 + Connection: close), and owner_code rate limit (429)", async () => {
     const f = await setupFixture();
 
@@ -1145,19 +1210,17 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       body: JSON.stringify({ jsonrpc: "2.0", id: 23, method: "tools/list" }),
     });
     expect(afterSecretsRewrite.status).toBe(401);
+  });
 
-    // 6. CLI `init --force` also clears store.json (#6)
-    const distCli = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "..",
-      "dist",
-      "cli.js",
-    );
-    if (fs.existsSync(distCli)) {
+  it.skipIf(!fs.existsSync(DIST_CLI))(
+    "CLI init --force revokes existing tokens in store.json (#6)",
+    async () => {
+      const f = await setupFixture();
+      await completeFullOAuthFlow(f);
       execFileSync(
         process.execPath,
         [
-          distCli,
+          DIST_CLI,
           "init",
           "--force",
           "--host",
@@ -1172,8 +1235,8 @@ describe("Security Matrix T-01 through T-12, Audit Regressions & OAuth 2.1", () 
       const clearedStore = new OAuthTokenStore(f.cfg.storePath);
       expect(clearedStore.stats().activeAccessTokens).toBe(0);
       expect(clearedStore.stats().activeRefreshTokens).toBe(0);
-    }
-  });
+    },
+  );
 
   it.skipIf(process.platform === "win32")(
     "edit_file and write_file preserve existing POSIX file mode (+x) (#7)",

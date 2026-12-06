@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -281,6 +282,44 @@ describe("pathGuard", () => {
       );
     },
   );
+
+  it.runIf(process.platform === "win32")(
+    "blocks Windows 8.3 short-name aliases for sensitive directories (.git)",
+    () => {
+      const root = makeTempDir("glm-win83-");
+      const workspace = path.join(root, "workspace");
+      const gitDir = path.join(workspace, ".git");
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.writeFileSync(path.join(gitDir, "config"), "[core]\n", "utf8");
+
+      const shortGitDir = execFileSync(
+        "cmd.exe",
+        ["/c", `for %I in ("${gitDir}") do @echo %~sI`],
+        { encoding: "utf8", windowsVerbatimArguments: true },
+      ).trim();
+      const shortBase = path.basename(shortGitDir);
+      if (
+        !shortGitDir ||
+        !fs.existsSync(shortGitDir) ||
+        !shortBase ||
+        shortBase.toLowerCase() === ".git"
+      ) {
+        // Volume has 8.3 short-name generation disabled for this directory.
+        return;
+      }
+
+      const opts = {
+        baseDir: workspace,
+        allowedRoots: [workspace],
+        protectedDirs: [],
+        enforceAllowedRoots: true,
+        mustExist: false,
+      };
+      expect(() =>
+        resolveSafePath(path.join(workspace, shortBase, "config"), opts),
+      ).toThrow(/sensitive/i);
+    },
+  );
 });
 
 describe("permissions engine", () => {
@@ -485,5 +524,38 @@ describe("envSanitizer & AuditLogger", () => {
     expect(lines.length).toBe(25);
     expect(lines.every((l) => !l.includes("diary.txt"))).toBe(true);
     expect(lines[0]).toContain("f.ts:1:hello");
+
+    // Exit code 2 with partial matches (e.g. one unreadable file) returns those matches,
+    // while exit code 2 with zero matches (e.g. invalid regex) still surfaces an error.
+    const partialExit2 = await runRipgrepSearch({
+      rgCommand: process.execPath,
+      rgArgs: [
+        "-e",
+        `const p=require("node:path"); console.log(p.join(process.argv[1],"ok.txt")+":1:hello"); console.error("rg: locked.txt: Permission denied"); process.exit(2);`,
+        root,
+      ],
+      targetPath: root,
+      targetIsFile: false,
+      permCtx,
+      maxMatches: 25,
+      timeoutMs: 10_000,
+    });
+    expect(partialExit2).toHaveLength(1);
+    expect(partialExit2[0]).toContain("ok.txt:1:hello");
+
+    await expect(
+      runRipgrepSearch({
+        rgCommand: process.execPath,
+        rgArgs: [
+          "-e",
+          `console.error("rg: regex parse error"); process.exit(2);`,
+        ],
+        targetPath: root,
+        targetIsFile: false,
+        permCtx,
+        maxMatches: 25,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toThrow(/regex parse error/i);
   });
 });

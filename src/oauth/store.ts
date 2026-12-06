@@ -440,21 +440,24 @@ export class OAuthTokenStore {
     if (rec.rotatedAtSec !== undefined) {
       const withinGrace =
         params.graceSec > 0 && nowSec - rec.rotatedAtSec <= params.graceSec;
-      if (withinGrace && !rec.graceUsed) {
+      const prevChild =
+        rec.childRefreshHash &&
+        Object.hasOwn(this.data.refreshTokens, rec.childRefreshHash)
+          ? this.data.refreshTokens[rec.childRefreshHash]
+          : undefined;
+      // Grace retry only applies if the client never used the previously minted child;
+      // if the child has already been rotated, replaying the parent is token theft.
+      const childUnused =
+        prevChild !== undefined && prevChild.rotatedAtSec === undefined;
+      if (withinGrace && !rec.graceUsed && childUnused) {
         // Invalidate the previously issued child access token and mark its refresh
         // token as an already-spent tombstone so presenting the superseded child
         // triggers reuse_detected and revokes the entire family.
         if (rec.childAccessHash) {
           delete this.data.accessTokens[rec.childAccessHash];
         }
-        if (
-          rec.childRefreshHash &&
-          Object.hasOwn(this.data.refreshTokens, rec.childRefreshHash)
-        ) {
-          const prevChild = this.data.refreshTokens[rec.childRefreshHash]!;
-          prevChild.rotatedAtSec = 0;
-          prevChild.graceUsed = true;
-        }
+        prevChild.rotatedAtSec = 0;
+        prevChild.graceUsed = true;
         rec.graceUsed = true;
         const result = this.mintTokenPairInMemory({
           clientId: rec.clientId,
