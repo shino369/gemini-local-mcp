@@ -2,60 +2,59 @@
 
 **繁體中文 (台灣) | [English](README.en.md)**
 
-專為 **Google Gemini（Web / 桌面版自訂應用程式）** 設計的**單一處理程序、安全強化本機 MCP 伺服器**，內建 **OAuth 2.1 + PKCE**，透過 **Tailscale Funnel** 安全連線至你的本機電腦（支援 **Windows、macOS 與 Linux**）。
+讓 **Google Gemini（網頁版／桌面版自訂應用程式）** 透過 **Tailscale Funnel** 安全連上你家電腦（支援 **Windows、macOS、Linux**）的本機 MCP 伺服器。內建 **OAuth 2.1 + PKCE**，只要跑一個程式就能搞定，不用煩瑣設定，也不會把電腦門戶大開。
 
-## 為什麼需要這個專案
+## 為什麼做這個專案？
 
-現有的做法通常落在兩個極端：
+網路上常見的做法通常不是太危險，就是太麻煩：
 
-- **主機暴露風險過高**：例如在 `127.0.0.1:8010` 開啟無驗證的 `supergateway`、常時開放動態用戶端註冊（DCR）、每次啟動都透過 `npx -y` 下載未鎖定版本的套件、以明文儲存權杖，以及將包含 `set_config_value` 在內的 Desktop Commander 權限全數開放。
-- **日常使用過度複雜**：例如強制依賴 WSL2 + Docker 容器隔離，導致無法直接使用原生 PowerShell、macOS/Linux 本機工具與本機 Git 專案庫。
+- **門戶大開型**：在 `127.0.0.1:8010` 開一個沒加密驗證的 `supergateway`、放著動態註冊（DCR）人人都能連、每次開機都用 `npx -y` 現場抓未鎖定版本的套件、token 明文存在硬碟，還把 Desktop Commander（連改自己設定的工具都有）整個開出去。
+- **過度隔離型**：一定要開 WSL2 + Docker 容器才能跑，結果 Windows 原生 PowerShell、macOS／Linux 本機工具、平常在寫的 Git 專案全都碰不到，用起來卡手卡腳。
 
-`gemini-local-mcp` 取兩者平衡：**單一 Node.js 處理程序、僅 2 個版本鎖定的執行期相依套件（`@modelcontextprotocol/sdk` + `zod`）、預設採 fail-closed 安全邊界，2 分鐘內即可完成跨平台部署。**
+`gemini-local-mcp` 走的是好上手又顧及安全的務實路線：**單一 Node.js 程式、只依賴 2 個鎖定版本的套件（`@modelcontextprotocol/sdk` + `zod`）、預設把危險權限關緊緊，2 分鐘就能在本機跑起來。**
 
-## 核心特色
+## 主要亮點
 
-- **單一處理程序，無須 `supergateway` 與 `npx -y`**：將 OAuth 2.1 閘道與無狀態 Streamable HTTP MCP 伺服器整合於單一處理程序，嚴格僅綁定於 `127.0.0.1:8020`。
-- **跨平台支援（Windows / macOS / Linux）**：提供 PowerShell（`scripts/*.ps1`）與 Bash（`scripts/*.sh`）專用啟動腳本與安全性驗證腳本，並附帶可選的 Windows 工作排程器、Linux `systemd` 與 macOS `launchd` 常駐安裝腳本。
-- **三種安全設定檔（`settings.json`）**：
-  - `readonly`：僅於 `allowedRoots` 範圍內開放 `list_files`、`read_file` 與 `search_files`。
-  - `workspace`（_預設_）：於 `allowedRoots` 內新增 `edit_file`、`write_file` 與預先核准的 `run_task` 任務。`run_shell` 預設停用，即使啟用亦會封鎖 shell 中繼字元。
-  - `power`：類似 Claude Code 的 `bypassPermissions` 工作流程，`permissions.deny` 永遠優先判定，並保留不可覆寫的硬式防護。
-- **不可覆寫的縱深防禦**：
-  - 伺服器設定／金鑰／狀態目錄（`~/.gemini-local-mcp`）與安裝目錄（`dist/cli.js`、`scripts/`）於所有工具與設定檔中一律強制禁止存取。
-  - 具備符號連結／目錄交接點解析能力（`realpath` 並向上追蹤尚未建立的新檔案父目錄）、禁止修改 `.git/`、封鎖混合斜線 UNC／ADS／Windows 尾端句點與空白／保留裝置名稱，並內建敏感檔案與目錄黑名單（`.env`、`*.pem`、`*.key`、`.ssh/`、`.aws/`、`credentials.json`、`secrets.json`、`store.json`、瀏覽器憑證檔）。
-  - 預設 `git` 任務強制加上 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`、淨化子處理程序環境變數（移除 `*SECRET*`、`*TOKEN*`、`*KEY*`、`MCP_*` 與雲端憑證）、逾時自動終止整棵處理程序樹。
-  - 不提供 `set_config_value` 或任何可由 AI 自我修改設定的工具。
-- **完整相容 Gemini 的 OAuth 2.1**：
-  - 預設採用預先註冊的固定用戶端（`POST /oauth/register` 回傳 `404`；若需要可透過 `oauth.allowDcr: true` 暫時開啟受限 DCR，且配對完成後切回 `allowDcr: false` 仍可繼續正常更新權杖）。
-  - 支援 Gemini 動態回呼網址（`https://oauth-redirect.googleusercontent.com/r/*`、`https://gemini.google.com/*`）並嚴格驗證路徑格式，亦支援以完全比對清單鎖定單一 URI。
-  - 同時於 `/.well-known/oauth-protected-resource` 與 `/.well-known/oauth-protected-resource/mcp` 提供 RFC 9728 中繼資料。
-  - 強制要求 PKCE `S256`、`state`、RFC 9207 `iss`、RFC 8707 `resource` 驗證、權限範圍強制檢查（`mcp:read` 與 `mcp:write`）、單次使用授權碼、綁定 Cookie 的 CSRF 核准頁面、`owner_code` 暴力破解速率限制，以及僅限信任主機的單鍵再次核准 Cookie。
-  - 磁碟上僅儲存 SHA-256 雜湊值（零明文權杖與密鑰）、執行 `revoke-all`／`rotate-secrets` 時執行中的伺服器自動即時重載、支援 RFC 7009 `/oauth/revoke`，以及具備子權杖作廢寬限期與重放全系列撤銷機制的 Refresh Token Rotation。
-- **隨用隨開的 Tailscale Funnel 啟動器（`scripts/session.ps1` / `scripts/session.sh`）**：自動啟動伺服器並開啟 `tailscale funnel --bg <port>`，按下 `Ctrl+C` 結束工作時自動執行 `tailscale funnel --https=443 off` 關閉對外公開。
+- **單一程式搞定，不用 `supergateway` 也不用 `npx -y`**：把 OAuth 2.1 驗證跟無狀態 Streamable HTTP MCP 伺服器合在一起，只綁定本機 `127.0.0.1:8020`，伺服器重開也不會害 Gemini 斷線重連。
+- **Windows / macOS / Linux 全支援**：內建 PowerShell（`scripts/*.ps1`）和 Bash（`scripts/*.sh`）一鍵啟動與安全檢查腳本，想開機常駐也有工作排程器、`systemd`、`launchd` 安裝腳本直接套用。
+- **三種安全模式（在 `settings.json` 切換）**：
+  - `readonly`：只能看檔案跟搜尋（`list_files`、`read_file`、`search_files`），而且限制在指定資料夾（`allowedRoots`）裡。
+  - `workspace`（_預設推薦_）：多了編輯、寫檔（`edit_file`、`write_file`）和事先定義好的固定指令（`run_task`）。`run_shell` 預設關閉，開起來也會擋掉各種串接與跳脫符號。
+  - `power`：跟 Claude Code 的 `bypassPermissions` 手感一樣，平常順順自動跑，但 `permissions.deny` 黑名單永遠優先攔截，底層安全鎖也關不掉。
+- **改不掉的底層安全鎖**：
+  - 伺服器自己的設定與金鑰資料夾（`~/.gemini-local-mcp`）和程式目錄（`dist/cli.js`、`scripts/`）寫死禁止存取，不管哪個模式、哪個工具都碰不到。
+  - 路徑檢查會追到底層真實路徑（擋掉 symlink／Windows junction 偷跑出去），封鎖 `.git/` 修改、各種 Windows 怪路徑（混合斜線 UNC、ADS、尾端句點與空白、保留裝置名稱），也會直接擋下 `.env`、`*.pem`、`*.key`、`.ssh/`、`.aws/`、`credentials.json`、瀏覽器密碼檔等敏感檔案。
+  - 預設的 `git` 任務強制關掉 `fsmonitor` 和 hooks；跑外部指令時會先清掉環境變數裡的各類 API Key／Secret／Token，逾時還會把整棵子程式一起收掉。
+  - 刻意不提供 `set_config_value` 或任何讓 AI 偷改設定的工具。
+- **實測相容 Gemini 的 OAuth 2.1**：
+  - 預設用事先建好的固定 Client（`/oauth/register` 直接回 `404`）。如果你的 Gemini 介面需要動態註冊，也可以暫時把 `oauth.allowDcr` 打開（限額 1 組且只認 Google 官方回呼網址），配對完關掉後，原本配好的連線還是能正常續用。
+  - 完整支援 Gemini 動態產生的 callback URL（`https://oauth-redirect.googleusercontent.com/r/*`、`https://gemini.google.com/*`），也同時在 `/.well-known/oauth-protected-resource` 和 `/.well-known/oauth-protected-resource/mcp` 回傳中繼資訊。
+  - 全程強制 PKCE `S256`、`state`、RFC 9207 `iss`、RFC 8707 `resource`、`mcp:read`／`mcp:write` 權限分離、單次授權碼、防 CSRF 核准頁面、`owner_code` 猜錯鎖定，還支援信任主機的單鍵再次核准 Cookie。
+  - 硬碟上不留任何明文密碼或 token（全部存 SHA-256 雜湊），跑 `revoke-all` 或 `rotate-secrets` 時，執行中的伺服器會自動即時生效；Refresh Token 輪換同時兼顧網路短暫重試與盜用偵測（偵測到重放直接整組撤銷）。
+- **用完即關的 Tailscale Funnel 啟動器（`scripts/session.ps1` / `scripts/session.sh`）**：幫你開伺服器順便開啟 `tailscale funnel --bg <port>`，工作結束按一下 `Ctrl+C`，就會自動執行 `tailscale funnel --https=443 off` 把對外連線關掉，不怕忘記關門。
 
-## 快速開始
+## 快速上手
 
-前置需求：**Node.js 22.12+**、**pnpm**，以及已登入的 **Tailscale**。
+先確認電腦已經裝好 **Node.js 22.12+**、**pnpm**，而且 **Tailscale** 已經登入。
 
 ### Windows（PowerShell）
 
 ```powershell
-# 1. 安裝鎖定版本相依套件並建置
+# 1. 安裝鎖定版本的套件並建置
 pnpm install
 pnpm build
 
-# 2. 初始化設定與認證資訊（自動偵測你的 Tailscale *.ts.net 主機名稱）
+# 2. 產生設定檔與登入資訊（會自動抓你這台電腦的 Tailscale *.ts.net 網址）
 node dist/cli.js init --root "C:\Users\<you>\Documents\Github" --profile workspace
 
-# 3. 檢查設定與安全性狀態
+# 3. 跑一下健康檢查，確認設定沒問題
 node dist/cli.js doctor
 
-# 4. 啟動隨用隨開工作階段（按 Ctrl+C 自動關閉 Tailscale Funnel）
+# 4. 隨開隨用啟動（按 Ctrl+C 會自動把 Tailscale Funnel 關掉）
 pwsh -File .\scripts\session.ps1
 ```
 
-在另一個終端機視窗執行即時安全性冒煙驗證（相容 Windows PowerShell 5.1 與 PowerShell 7）：
+想順便測試一下安全防護有沒有正常運作，開另一個視窗跑這行就好（Windows PowerShell 5.1 和 PowerShell 7 都能跑）：
 
 ```powershell
 pwsh -File .\scripts\verify-security.ps1
@@ -64,47 +63,47 @@ pwsh -File .\scripts\verify-security.ps1
 ### macOS / Linux（Bash）
 
 ```bash
-# 1. 安裝鎖定版本相依套件並建置
+# 1. 安裝鎖定版本的套件並建置
 pnpm install
 pnpm build
 
-# 2. 初始化設定與認證資訊（自動偵測你的 Tailscale *.ts.net 主機名稱）
+# 2. 產生設定檔與登入資訊（會自動抓你這台電腦的 Tailscale *.ts.net 網址）
 node dist/cli.js init --root "$HOME/projects" --profile workspace
 
-# 3. 檢查設定與安全性狀態
+# 3. 跑一下健康檢查，確認設定沒問題
 node dist/cli.js doctor
 
-# 4. 啟動隨用隨開工作階段（按 Ctrl+C 自動關閉 Tailscale Funnel）
+# 4. 隨開隨用啟動（按 Ctrl+C 會自動把 Tailscale Funnel 關掉）
 ./scripts/session.sh
 ```
 
-在另一個終端機視窗執行即時安全性冒煙驗證：
+開另一個終端機跑安全測試：
 
 ```bash
 ./scripts/verify-security.sh
 ```
 
-### 在 Gemini（Web / 桌面版）中連線
+### 在 Gemini（網頁版／桌面版）裡設定連線
 
-1. 開啟 **Gemini** → **設定** → **應用程式連結（Connected Apps）** → **自訂應用程式（Custom Apps）** → **建立自訂應用程式**。
-2. 輸入 **MCP 伺服器網址**：`https://<machine>.<tailnet>.ts.net/mcp`。
-3. 展開 **進階設定（Additional settings）**，貼上 `init` 輸出的 **Client ID** 與 **Client Secret**。
-4. 進入核准頁面後輸入 **Owner Code** 完成授權。
-5. 儲存應用程式，於新的 Gemini 對話中輸入 `@<應用程式名稱>` 即可開始呼叫本機工具。
+1. 打開 **Gemini** → **設定** → **應用程式連結（Connected Apps）** → **自訂應用程式（Custom Apps）** → **建立自訂應用程式**。
+2. 在 **MCP 伺服器網址** 貼上：`https://<machine>.<tailnet>.ts.net/mcp`。
+3. 點開 **進階設定（Additional settings）**，把剛剛 `init` 印出來的 **Client ID** 和 **Client Secret** 貼進去。
+4. 跳到授權核准頁面時，輸入你的 **Owner Code** 按核准。
+5. 幫這個 App 取個名字存起來，開新對話打 `@<應用程式名稱>` 就能叫 Gemini 幫你操作本機檔案了。
 
-> **提示（DCR 備援方式）：** 若你的 Gemini 介面未顯示手動輸入 Client ID／Client Secret 的欄位，可暫時將 `~/.gemini-local-mcp/settings.json` 中的 `"allowDcr"` 改為 `true`（上限為 `maxDcrClients: 1`，且嚴格限制僅允許 Google 官方回呼網址），完成首次配對後再改回 `false`；已完成配對的用戶端仍會持續正常運作。
+> **小提醒（如果畫面找不到 Client ID 欄位）：** 如果你那邊的 Gemini 介面沒有提供手動輸入 Client ID／Client Secret，可以先把 `~/.gemini-local-mcp/settings.json` 裡的 `"allowDcr"` 改成 `true`（預設上限 1 組，而且只接受 Google 官方回呼網址），等配對成功後再改回 `false`，原本連好的 Gemini 還是會繼續正常運作。
 
-## 安全設定檔與 `settings.json`
+## 三種安全模式與 `settings.json`
 
-設定檔位於 `~/.gemini-local-mcp/settings.json`（Windows 上套用使用者專屬 NTFS ACL，macOS 與 Linux 上套用 `0700` 權限）。
+設定檔放在 `~/.gemini-local-mcp/settings.json`（Windows 會自動鎖成只有你本人跟 SYSTEM 能讀寫，macOS／Linux 則是 `0700`）。
 
-| 設定檔                | 開放工具                                                                                        | 路徑範圍                                                     | Shell（`run_shell`）                         |
-| :-------------------- | :---------------------------------------------------------------------------------------------- | :----------------------------------------------------------- | :------------------------------------------- |
-| `readonly`            | `list_files`、`read_file`、`search_files`                                                       | 僅限 `allowedRoots`                                          | 停用                                         |
-| `workspace`（_預設_） | 上述工具 + `edit_file`、`write_file`、`run_task`（若 `shell.enabled: true` 則另含 `run_shell`） | 僅限 `allowedRoots`                                          | 預設停用；啟用時採無中繼字元之白名單制       |
-| `power`               | 全部工具（當 `shell.enabled: true`）                                                            | 若有設定 `allowedRoots` 則受其限制；否則為本機減去硬式封鎖區 | 啟用，硬式防護與 `permissions.deny` 永遠生效 |
+| 模式                  | 會開放哪些工具                                                                              | 可存取範圍                                                 | Shell（`run_shell`）                           |
+| :-------------------- | :------------------------------------------------------------------------------------------ | :--------------------------------------------------------- | :--------------------------------------------- |
+| `readonly`            | `list_files`、`read_file`、`search_files`                                                   | 限 `allowedRoots` 內                                       | 關閉                                           |
+| `workspace`（_預設_） | 上面那些 + `edit_file`、`write_file`、`run_task`（開了 `shell.enabled` 才會有 `run_shell`） | 限 `allowedRoots` 內                                       | 預設關閉；開啟時只放白名單且禁用串接符號       |
+| `power`               | 全部工具（當 `shell.enabled: true`）                                                        | 有設 `allowedRoots` 就照範圍走；沒設則為本機扣除硬式黑名單 | 開啟，但底層保護跟 `permissions.deny` 一樣照攔 |
 
-### CLI 指令參考
+### 常用 CLI 指令
 
 ```bash
 node dist/cli.js init [--host <ts.net>] [--root <dir1,dir2>] [--profile workspace|readonly|power] [--port 8020] [--shell pwsh|powershell|git-bash|custom] [--force]
@@ -114,38 +113,38 @@ node dist/cli.js revoke-all [--data-dir <dir>]
 node dist/cli.js rotate-secrets [--data-dir <dir>]
 ```
 
-## 背景常駐服務（選用）
+## 想開機常駐在背景？（選用）
 
-建議優先使用 `scripts/session.ps1` 或 `scripts/session.sh`，僅在實際操作 Gemini 時才對外開啟連線。若確實需要開機自動常駐執行：
+平常還是最推薦用 `scripts/session.ps1` 或 `scripts/session.sh`，要用的時候再開最安心。如果真的需要一直掛在背景：
 
 - **Windows（工作排程器）：**
   ```powershell
   pwsh -File .\scripts\install-task.ps1
-  # 移除：
+  # 想移除：
   pwsh -File .\scripts\uninstall-task.ps1
   ```
 - **Linux（`systemd --user`）：**
   ```bash
   ./scripts/install-systemd.sh
-  # 移除：
+  # 想移除：
   ./scripts/uninstall-systemd.sh
   ```
 - **macOS（`launchd`）：**
   ```bash
   ./scripts/install-launchd.sh
-  # 移除：
+  # 想移除：
   ./scripts/uninstall-launchd.sh
   ```
 
-## 資安事件應變／緊急斷開
+## 發現怪怪的？緊急斷開與重設金鑰
 
 ```bash
-# 1. 立即關閉對外網路公開
+# 1. 第一時間關掉對外公開
 tailscale funnel --https=443 off
 
-# 2. 撤銷所有權杖並重新產生 Client Secret、Owner Code 與 Cookie 金鑰
-#    （執行中的伺服器會自動偵測並重載 store.json 與 secrets.json）
+# 2. 一次作廢全部舊 token，順便換掉 Client Secret、Owner Code 和 Cookie 金鑰
+#    （執行中的伺服器會自動讀到新檔案，不用手動重開也會立刻生效）
 node dist/cli.js rotate-secrets
 ```
 
-完整的威脅模型與安全防禦細節請參閱 [SECURITY.md](SECURITY.md)。
+想看完整的威脅模型跟每一層安全設計細節，可以直接翻 [SECURITY.md](SECURITY.md)。
