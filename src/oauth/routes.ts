@@ -695,10 +695,18 @@ ${authSection}
 
     const payload = Buffer.from(html, "utf8");
     const redirectOrigin = new URL(redirectUri).origin;
+    const formActionOrigins = [
+      ...new Set(["'self'", redirectOrigin, "https://gemini.google.com"]),
+    ].join(" ");
     applySecurityHeaders(res);
+    // Use same-origin instead of no-referrer on the HTML approval page:
+    // browsers send `Origin: null` on same-origin <form method="post"> when the
+    // document has `Referrer-Policy: no-referrer`, which would fail our Origin guard.
+    // `same-origin` still strips Referer on cross-origin redirects to Google.
+    res.setHeader("Referrer-Policy", "same-origin");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; base-uri 'none'; frame-ancestors 'none'`,
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${formActionOrigins}; base-uri 'none'; frame-ancestors 'none'`,
     );
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
