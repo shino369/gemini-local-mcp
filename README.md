@@ -1,6 +1,6 @@
 # gemini-local-mcp
 
-**繁體中文 (台灣) | [English](README.en.md)**
+**中文 | [English](README.en.md)**
 
 內建 **OAuth 2.1 + PKCE** 的本機 MCP 伺服器，讓你透過 **Tailscale Funnel** 從 **Google Gemini（網頁版 / 桌面版 Custom Apps）** 控制本機電腦（**Windows、macOS 或 Linux**）；當 **Antigravity** 額度用完時，依然可以繼續推進手邊任務。
 
@@ -43,7 +43,7 @@
 ```powershell
 pnpm install
 pnpm build
-node dist/cli.js init --root "C:\Users\<you>\Documents\Github" --profile workspace
+node dist/cli.js init --root "C:\Users\<you>\the-dir-you-want-gemini-to-access" --profile workspace
 node dist/cli.js doctor
 ```
 
@@ -52,7 +52,7 @@ node dist/cli.js doctor
 ```bash
 pnpm install
 pnpm build
-node dist/cli.js init --root "$HOME/projects" --profile workspace
+node dist/cli.js init --root "$HOME/the-dir-you-want-gemini-to-access" --profile workspace
 node dist/cli.js doctor
 ```
 

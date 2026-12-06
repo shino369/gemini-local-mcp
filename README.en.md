@@ -1,6 +1,6 @@
 # gemini-local-mcp
 
-**[繁體中文 (台灣)](README.md) | English**
+**[中文](README.md) | English**
 
 A local MCP server with built-in **OAuth 2.1 + PKCE** that lets you control your computer (**Windows, macOS, or Linux**) from **Google Gemini (Web / Desktop Custom Apps)** over **Tailscale Funnel** — handy for keeping work moving when your **Antigravity** usage runs out.
 
@@ -43,7 +43,7 @@ Prerequisites: **Node.js 22.12+**, **pnpm**, and **Tailscale** logged in.
 ```powershell
 pnpm install
 pnpm build
-node dist/cli.js init --root "C:\Users\<you>\Documents\Github" --profile workspace
+node dist/cli.js init --root "C:\Users\<you>\the-dir-you-want-gemini-to-access" --profile workspace
 node dist/cli.js doctor
 ```
 
@@ -52,7 +52,7 @@ node dist/cli.js doctor
 ```bash
 pnpm install
 pnpm build
-node dist/cli.js init --root "$HOME/projects" --profile workspace
+node dist/cli.js init --root "$HOME/the-dir-you-want-gemini-to-access" --profile workspace
 node dist/cli.js doctor
 ```
 
