@@ -2,109 +2,107 @@
 
 **[繁體中文 (台灣)](README.md) | English**
 
-A **single-process, security-hardened local MCP server** with built-in **OAuth 2.1 + PKCE** designed for connecting **Google Gemini (Web / Desktop Custom Apps)** to your local PC (**Windows, macOS, and Linux**) over **Tailscale Funnel**.
+A local MCP server with built-in **OAuth 2.1 + PKCE** that lets you control your computer (**Windows, macOS, or Linux**) from **Google Gemini (Web / Desktop Custom Apps)** over **Tailscale Funnel** — handy for keeping work moving when your **Antigravity** usage runs out.
 
-## Why this exists
+## Features
 
-Existing setups either:
-
-- **Over-expose the host** (e.g., an unauthenticated `supergateway` on `127.0.0.1:8010`, open Dynamic Client Registration, `npx -y` on every startup, plaintext token storage, unrestricted Desktop Commander tools including `set_config_value`), or
-- **Over-engineer for daily use** (e.g., requiring WSL2 + Docker containers that block native PowerShell/macOS/Linux tools and local git repositories).
-
-`gemini-local-mcp` takes the middle path: **one Node.js process, two pinned runtime dependencies (`@modelcontextprotocol/sdk` + `zod`), fail-closed security defaults, and a 2-minute cross-platform setup.**
-
-## Key Features
-
-- **Single process, zero `supergateway`, zero `npx -y`**: OAuth 2.1 gateway and stateless Streamable HTTP MCP server share one process bound strictly to `127.0.0.1:8020`.
-- **Cross-platform (Windows / macOS / Linux)**: First-class launchers and security verification scripts for PowerShell (`scripts/*.ps1`) and Bash (`scripts/*.sh`), plus optional Task Scheduler, systemd, and launchd installers.
+- **Control your PC from Gemini**: Inspect and search files (`list_files`, `read_file`, `search_files`), edit or create code and docs (`edit_file`, `write_file`), run pre-approved commands (`run_task`), and optionally run local shell commands (`run_shell`).
+- **Single-process & lightweight**: Runs OAuth 2.1 authentication and the stateless Streamable HTTP MCP server in one Node.js process with only two pinned runtime dependencies (`@modelcontextprotocol/sdk` and `zod`) — no `supergateway`, no Python proxy, and no `npx -y`.
 - **Three security profiles (`settings.json`)**:
-  - `readonly` — exposes only `list_files`, `read_file`, and `search_files` inside `allowedRoots`.
-  - `workspace` _(default)_ — adds `edit_file`, `write_file`, and pre-approved `run_task` commands inside `allowedRoots`. `run_shell` is disabled by default and metacharacter-restricted if enabled.
-  - `power` — Claude Code–style `bypassPermissions` workflow with `permissions.deny` always taking precedence, plus non-overridable hardcoded protections.
-- **Non-overridable defense in depth**:
-  - Server config/secrets/state directory (`~/.gemini-local-mcp`) and install directory (`dist/cli.js`, `scripts/`) are hardcoded off-limits across all tools and profiles.
-  - Symlink/junction-aware path resolution (`realpath` with non-existent leaf parent walk), `.git/` write protection, mixed-slash UNC / ADS / trailing dot-space / reserved-device blocking, and hardcoded sensitive file/directory blocks (`.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`, `credentials.json`, `secrets.json`, `store.json`, browser credential stores).
-  - Hardened default `git` tasks (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`), sanitized child-process environment (strips `*SECRET*`, `*TOKEN*`, `*KEY*`, `MCP_*`, cloud credentials), timeout + process-tree termination.
-  - No `set_config_value` or self-modification tool exists.
-- **Gemini-compatible OAuth 2.1**:
-  - Fixed pre-registered client by default (`POST /oauth/register` returns `404`; optional constrained DCR mode available via `oauth.allowDcr: true`, and paired DCR clients keep working after you switch `allowDcr` back to `false`).
-  - Supports Gemini's dynamic callback URLs (`https://oauth-redirect.googleusercontent.com/r/*`, `https://gemini.google.com/*`) with strict validation, plus optional exact-URI pinning.
-  - Serves RFC 9728 metadata on both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`.
-  - Mandatory PKCE `S256`, `state`, RFC 9207 `iss`, RFC 8707 `resource` validation, scope enforcement (`mcp:read` vs `mcp:write`), single-use auth codes, CSRF-bound approval page, rate-limited `owner_code`, and optional trusted-host one-click re-approval cookie.
-  - SHA-256 hashed persistence (zero plaintext tokens/secrets on disk), live reload on `revoke-all`/`rotate-secrets`, RFC 7009 `/oauth/revoke`, and Refresh Token Rotation with child-invalidation grace window + family-wide replay revocation.
-- **On-demand Tailscale Funnel launcher (`scripts/session.ps1` / `scripts/session.sh`)**: Starts the server + `tailscale funnel --bg <port>`, and automatically runs `tailscale funnel --https=443 off` when you press `Ctrl+C`.
+  - `readonly`: `list_files`, `read_file`, and `search_files` inside `allowedRoots` only.
+  - `workspace` _(default)_: Adds `edit_file`, `write_file`, and pre-approved `run_task` commands inside `allowedRoots`. `run_shell` stays off by default.
+  - `power`: Claude Code–style `bypassPermissions` workflow where `permissions.deny` and hardcoded protections still apply.
+- **Cross-platform scripts**: On-demand session launchers (`scripts/session.ps1` / `scripts/session.sh`), live security smoke checks (`scripts/verify-security.ps1` / `scripts/verify-security.sh`), and optional background service installers (Windows Task Scheduler, Linux `systemd`, macOS `launchd`).
+- **Gemini-ready OAuth 2.1**: Supports Gemini's dynamic callback URLs (`https://oauth-redirect.googleusercontent.com/r/*`, `https://gemini.google.com/*`), RFC 9728 metadata on both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`, mandatory PKCE `S256`, RFC 9207 `iss`, RFC 8707 `resource`, and RFC 7009 `/oauth/revoke`.
 
-## Quick Start
+## Security Considerations
+
+Exposing local machine actions to an online AI introduces two main risks: unauthorized internet access and indirect prompt injection after authentication. `gemini-local-mcp` mitigates both by default:
+
+- **Transport & HTTP boundary**: Binds strictly to `127.0.0.1:8020` (fail-closed against non-loopback binds). Eliminates any unauthenticated localhost bridge port (`supergateway`), validates `Host` and `Origin` against strict allowlists, and never returns `Access-Control-Allow-Origin: *`.
+- **Authentication & token hygiene**: Dynamic Client Registration (`POST /oauth/register`) is disabled by default (`404`); every `/mcp` request requires a valid OAuth Bearer token with enforced scopes (`mcp:read` / `mcp:write`). Secrets and tokens are stored only as SHA-256 hashes, `owner_code` approval is CSRF-protected and rate-limited, and Refresh Token Rotation revokes the entire token family if replay is detected.
+- **Non-overridable tool guardrails**:
+  - The server's own config/secrets folder (`~/.gemini-local-mcp`) and install directory (`dist/cli.js`, `scripts/`) are hardcoded off-limits across all tools and profiles.
+  - Path resolution follows symlinks/junctions (`realpath`), blocks `.git/` tampering, blocks Windows path tricks (mixed-slash UNC, ADS, trailing dots/spaces, reserved device names), and blocks sensitive files/folders (`.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`, `credentials.json`, `secrets.json`, `store.json`, browser credential files).
+  - Default `git` tasks disable `core.fsmonitor` and hooks; child processes run with sanitized environment variables (`*SECRET*`, `*TOKEN*`, `*KEY*`, `MCP_*`, and cloud credentials stripped) and process-tree timeout cleanup. No `set_config_value` or self-modification tool exists.
+- **Recommended operating practices**:
+  - Use `scripts/session.ps1` / `scripts/session.sh` instead of keeping Tailscale Funnel open 24/7 — pressing `Ctrl+C` automatically runs `tailscale funnel --https=443 off`.
+  - Keep `profile: "workspace"` with `shell.enabled: false` for everyday tasks. Enabling `power` mode / `run_shell` trades strict containment for convenience; avoid browsing untrusted external pages in the same Gemini chat that has write or shell access.
+  - If you suspect a leak, run `tailscale funnel --https=443 off` and `node dist/cli.js rotate-secrets` (running servers pick up revoked/rotated files automatically).
+
+See [SECURITY.md](SECURITY.md) for the full threat model.
+
+## How to Use
 
 Prerequisites: **Node.js 22.12+**, **pnpm**, and **Tailscale** logged in.
 
-### Windows (PowerShell)
+### 1. Install and initialize
+
+**Windows (PowerShell):**
 
 ```powershell
-# 1. Install pinned dependencies and build
 pnpm install
 pnpm build
-
-# 2. Initialize config and credentials (auto-detects your Tailscale *.ts.net host)
 node dist/cli.js init --root "C:\Users\<you>\Documents\Github" --profile workspace
-
-# 3. Verify configuration
 node dist/cli.js doctor
+```
 
-# 4. Start an on-demand session (auto-closes Tailscale Funnel on Ctrl+C)
+**macOS / Linux (Bash):**
+
+```bash
+pnpm install
+pnpm build
+node dist/cli.js init --root "$HOME/projects" --profile workspace
+node dist/cli.js doctor
+```
+
+`init` auto-detects your Tailscale `*.ts.net` hostname, creates `~/.gemini-local-mcp/settings.json` and hashed credentials (`secrets.json`), locks down folder permissions (NTFS ACL on Windows, `0700` on macOS/Linux), and prints your one-time **Client ID**, **Client Secret**, and **Owner Code**.
+
+### 2. Start an on-demand session
+
+**Windows:**
+
+```powershell
 pwsh -File .\scripts\session.ps1
 ```
 
-In another terminal, run the live security smoke check (works on both Windows PowerShell 5.1 and PowerShell 7):
-
-```powershell
-pwsh -File .\scripts\verify-security.ps1
-```
-
-### macOS / Linux (Bash)
+**macOS / Linux:**
 
 ```bash
-# 1. Install pinned dependencies and build
-pnpm install
-pnpm build
-
-# 2. Initialize config and credentials (auto-detects your Tailscale *.ts.net host)
-node dist/cli.js init --root "$HOME/projects" --profile workspace
-
-# 3. Verify configuration
-node dist/cli.js doctor
-
-# 4. Start an on-demand session (auto-closes Tailscale Funnel on Ctrl+C)
 ./scripts/session.sh
 ```
 
-In another terminal, run the live security smoke check:
+Press `Ctrl+C` when finished — Tailscale Funnel closes automatically.
+
+_(Optional)_ Verify the running server from a second terminal:
+
+```powershell
+# Windows (PowerShell 5.1 or 7)
+pwsh -File .\scripts\verify-security.ps1
+```
 
 ```bash
+# macOS / Linux
 ./scripts/verify-security.sh
 ```
 
-### Connecting from Gemini (Web / Desktop)
+### 3. Connect from Gemini (Web / Desktop)
 
 1. Open **Gemini** → **Settings** → **Connected Apps** → **Custom Apps** → **Create custom app**.
-2. Enter your **MCP Server URL**: `https://<machine>.<tailnet>.ts.net/mcp`.
-3. Open **Additional settings** and paste the **Client ID** and **Client Secret** printed by `init`.
-4. Proceed to the approval page and enter your **Owner Code**.
-5. Save the app and mention `@<AppName>` in a new Gemini chat to use it.
+2. Set **MCP Server URL** to `https://<machine>.<tailnet>.ts.net/mcp`.
+3. Open **Additional settings** and paste the **Client ID** and **Client Secret** from step 1.
+4. Approve the connection on the consent page using your **Owner Code**.
+5. Save the app, then mention `@<AppName>` in a new Gemini chat to start working.
 
-> **Tip (DCR fallback):** If your Gemini UI tier does not show manual Client ID/Secret fields, temporarily set `"allowDcr": true` in `~/.gemini-local-mcp/settings.json` (`maxDcrClients: 1`, restricted strictly to Google redirect patterns), complete pairing once, and set `"allowDcr": false` again — the already-paired client continues working normally.
+> **DCR fallback:** If your Gemini UI does not show manual Client ID/Secret fields, temporarily set `"allowDcr": true` in `~/.gemini-local-mcp/settings.json` (`maxDcrClients: 1`, restricted to Google redirect patterns), pair once, and set `"allowDcr": false` again — the paired client keeps working.
 
-## Security Profiles & `settings.json`
-
-Your config lives in `~/.gemini-local-mcp/settings.json` (protected by NTFS ACL on Windows / `0700` on macOS & Linux).
+### 4. Profiles & CLI reference
 
 | Profile                 | Exposed Tools                                                                          | Path Scope                                                    | Shell (`run_shell`)                                         |
 | :---------------------- | :------------------------------------------------------------------------------------- | :------------------------------------------------------------ | :---------------------------------------------------------- |
 | `readonly`              | `list_files`, `read_file`, `search_files`                                              | `allowedRoots` only                                           | Disabled                                                    |
 | `workspace` _(default)_ | Above + `edit_file`, `write_file`, `run_task` (+ `run_shell` if `shell.enabled: true`) | `allowedRoots` only                                           | Off by default; allowlist without metacharacters if enabled |
-| `power`                 | All tools (when `shell.enabled: true`)                                                 | `allowedRoots` if set; otherwise local minus hardcoded blocks | Enabled with hardcoded + `permissions.deny` always enforced |
-
-### CLI Reference
+| `power`                 | All tools (when `shell.enabled: true`)                                                 | `allowedRoots` if set; otherwise local minus hardcoded blocks | Enabled with hardcoded + `permissions.deny` enforced        |
 
 ```bash
 node dist/cli.js init [--host <ts.net>] [--root <dir1,dir2>] [--profile workspace|readonly|power] [--port 8020] [--shell pwsh|powershell|git-bash|custom] [--force]
@@ -114,38 +112,17 @@ node dist/cli.js revoke-all [--data-dir <dir>]
 node dist/cli.js rotate-secrets [--data-dir <dir>]
 ```
 
-## Always-On Service (Optional)
+### 5. Optional always-on background service
 
-Prefer `scripts/session.ps1` / `scripts/session.sh` so your PC is only reachable while you actively use Gemini. If you need an always-on background service:
+If you need always-on access instead of `session.ps1` / `session.sh`:
 
-- **Windows (Task Scheduler):**
-  ```powershell
-  pwsh -File .\scripts\install-task.ps1
-  # Remove:
-  pwsh -File .\scripts\uninstall-task.ps1
-  ```
-- **Linux (`systemd --user`):**
-  ```bash
-  ./scripts/install-systemd.sh
-  # Remove:
-  ./scripts/uninstall-systemd.sh
-  ```
-- **macOS (`launchd`):**
-  ```bash
-  ./scripts/install-launchd.sh
-  # Remove:
-  ./scripts/uninstall-launchd.sh
-  ```
+- **Windows (Task Scheduler):** `pwsh -File .\scripts\install-task.ps1` (remove: `uninstall-task.ps1`)
+- **Linux (`systemd --user`):** `./scripts/install-systemd.sh` (remove: `uninstall-systemd.sh`)
+- **macOS (`launchd`):** `./scripts/install-launchd.sh` (remove: `uninstall-launchd.sh`)
 
-## Incident Response / Kill Switch
+### Emergency kill switch
 
 ```bash
-# 1. Immediately close internet exposure
 tailscale funnel --https=443 off
-
-# 2. Revoke all tokens and rotate client secret + owner code + cookie key
-#    (running servers reload store.json / secrets.json automatically)
 node dist/cli.js rotate-secrets
 ```
-
-See [SECURITY.md](SECURITY.md) for the full threat model and security controls.
