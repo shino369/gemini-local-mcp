@@ -1,0 +1,9 @@
+packages:
+  - .
+
+minimumReleaseAge: 10080
+trustPolicy: no-downgrade
+engineStrict: true
+
+allowBuilds:
+  esbuild: true
